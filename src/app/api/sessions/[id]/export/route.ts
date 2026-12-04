@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import JSZip from "jszip";
 import { authorize, errorResponse } from "@/lib/http";
 import { readSession } from "@/lib/store";
+import { writeGenerationLog } from "@/lib/artifacts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -9,6 +10,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   try {
     authorize(request);
     const session = await readSession((await params).id);
+    writeGenerationLog(session);
     const zip = new JSZip();
     for (const item of Object.values(session.artifacts)) zip.file(item.name, item.encoding === "base64" ? Buffer.from(item.content, "base64") : item.content);
     zip.file("llm-calls.json", JSON.stringify(session.logs, null, 2));

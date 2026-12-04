@@ -5,6 +5,14 @@ import type { Session, Table } from "./types";
 
 export const designDocumentNames = ["conceptual-model.md", "logical-schema.md", "normalization.md", "assumptions.md"];
 
+export function deferredDecisionsMarkdown(session: Session) {
+  const decisions = [
+    ...session.interview.pending.map(question => `- **Deferred — follow-up needed:** ${question.question}`),
+    ...(session.design?.assumptions ?? []).map(assumption => `- **Deferred — assumption for review:** ${assumption}`),
+  ];
+  return decisions.length ? decisions.join("\n") : "- None. No interview follow-ups or unconfirmed design assumptions remain.";
+}
+
 function withDiagram(session: Session, markdown: string, kind: "conceptual" | "logical") {
   const names = diagramArtifactNames[kind];
   if (session.artifacts[names.image]?.mime !== "image/png") return markdown;
@@ -63,7 +71,7 @@ export function designTextOutputs(session: Session): { name: string; title: stri
   const assumptions = [
     "Assumptions and remaining ambiguity: " + design.name, version,
     "This text explains the assumptions needed to interpret the model and its relationships. Review these decisions before approving the design; unconfirmed assumptions are not established user requirements.",
-    "Design assumptions", paragraphs(design.assumptions),
+    "Deferred decisions", deferredDecisionsMarkdown(session),
     "Operational assumptions",
     "Run the schema and sample data in an existing empty database with suitable CREATE privileges, never directly against production.",
     "All sample records are synthetic. They are not an exhaustive performance, concurrency or security test. Monetary decimal values are illustrative; production applications need exact decimal serialization.",

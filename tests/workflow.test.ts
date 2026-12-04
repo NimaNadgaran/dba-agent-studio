@@ -78,6 +78,15 @@ test("sessions resume from disk, output directory contains complete artifacts, s
   assert.equal(restored.designVersion, session.designVersion); assert.equal(restored.stage, 6);
   assert.ok((await listSessions()).some(item => item.id === session.id));
   assert.equal(await readFile(path.join(temporary, "outputs", session.id, "seed.sql"), "utf8"), session.artifacts["seed.sql"].content);
+  const outputDirectory = path.join(temporary, "outputs", session.id);
+  const exportedRequirements = await readFile(path.join(outputDirectory, "requirements.md"), "utf8");
+  const exportedAssumptions = await readFile(path.join(outputDirectory, "assumptions.md"), "utf8");
+  const exportedGenerationLog = await readFile(path.join(outputDirectory, "generation-log.md"), "utf8");
+  assert.match(exportedRequirements, /## Deferred decisions/);
+  assert.match(exportedAssumptions, /Deferred decisions/);
+  assert.deepEqual(exportedRequirements.match(/Deferred — assumption for review:.*$/gm), exportedAssumptions.match(/Deferred — assumption for review:.*$/gm));
+  assert.match(exportedGenerationLog, /## Requests/);
+  assert.match(exportedGenerationLog, /offline-fixture/);
   const diagnosticId = await saveProviderCheck(session.logs.slice(0, 1));
   const diagnostic = JSON.parse(await readFile(path.join(temporary, "data", "provider-checks", `${diagnosticId}.json`), "utf8"));
   assert.equal(diagnostic.logs.length, 1);

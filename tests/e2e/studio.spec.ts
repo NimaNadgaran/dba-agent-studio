@@ -117,9 +117,17 @@ test("desktop guided example completes all six stages, renders diagrams and expo
   await page.getByRole("button", { name: "Download complete bundle" }).click();
   const download = await downloadPromise;
   const zip = await JSZip.loadAsync(await fs.readFile((await download.path())!));
-  for (const name of ["intake.md", "requirements.md", "dbms-choice.md", "conceptual-model.md", "logical-schema.md", "normalization.md", "assumptions.md", "changelog.md", "schema.sql", "seed.sql", "validation.md", "design.json", "llm-calls.json", "session.json"]) expect(zip.file(name), name).toBeTruthy();
+  for (const name of ["intake.md", "requirements.md", "dbms-choice.md", "conceptual-model.md", "logical-schema.md", "normalization.md", "assumptions.md", "changelog.md", "schema.sql", "seed.sql", "validation.md", "design.json", "generation-log.md", "llm-calls.json", "session.json"]) expect(zip.file(name), name).toBeTruthy();
   expect(await zip.file("schema.sql")!.async("string")).toContain('"phone"');
   expect(await zip.file("requirements.md")!.async("string")).toContain("Interview round 2");
+  const generationLog = await zip.file("generation-log.md")!.async("string");
+  expect(generationLog).toContain("## Requests");
+  expect(generationLog).toContain("Stage");
+  const requirementsText = await zip.file("requirements.md")!.async("string");
+  const assumptionsText = await zip.file("assumptions.md")!.async("string");
+  expect(requirementsText).toContain("## Deferred decisions");
+  expect(assumptionsText).toContain("Deferred decisions");
+  expect(requirementsText.match(/Deferred — assumption for review:/g)).toEqual(assumptionsText.match(/Deferred — assumption for review:/g));
   for (const name of ["conceptual-model.md", "logical-schema.md", "normalization.md", "assumptions.md"]) {
     const text = await zip.file(name)!.async("string");
     expect(text).toContain("This text explains");

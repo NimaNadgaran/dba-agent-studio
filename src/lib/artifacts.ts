@@ -1,4 +1,4 @@
-import { designDocumentNames, designTextOutputs } from "./design-documents";
+import { deferredDecisionsMarkdown, designDocumentNames, designTextOutputs } from "./design-documents";
 import { formatDuration, formatStamp } from "./provenance";
 import type { Artifact, Session, Stage, Validation } from "./types";
 
@@ -21,7 +21,7 @@ export function writeIntake(session: Session) {
 
 export function writeRequirements(session: Session) {
   const rounds = session.interview.rounds.map((round, index) => `## Interview round ${index + 1}\n\n${round.questions.map(question => `### ${question.category}\n\n**Question:** ${question.question}\n\n**Answer:** ${round.answers[question.id] ?? "Not yet answered"}`).join("\n\n")}\n\n${round.rationale ?? ""}`).join("\n\n");
-  artifact(session, "requirements.md", `# Requirements — ${session.title}\n\n**Status:** ${session.interview.ready ? "Interview complete" : "Interview in progress"}\n\n## System brief\n\n${session.description}\n\n## Consolidated requirements\n\n${session.interview.summary || session.intake?.summary || "Awaiting interview."}\n\n${rounds}\n\n## Interview decision\n\n${session.interview.rationale}\n\n## Outstanding questions\n\n${bullet(session.interview.pending.map(question => question.question))}\n`, 2);
+  artifact(session, "requirements.md", `# Requirements — ${session.title}\n\n**Status:** ${session.interview.ready ? "Interview complete" : "Interview in progress"}\n\n## System brief\n\n${session.description}\n\n## Consolidated requirements\n\n${session.interview.summary || session.intake?.summary || "Awaiting interview."}\n\n${rounds}\n\n## Interview decision\n\n${session.interview.rationale}\n\n## Deferred decisions\n\n${deferredDecisionsMarkdown(session)}\n`, 2);
   if (session.changes.length) session.artifacts["requirements.md"].content += `\n## Current requirements after revisions\n\nThe original brief and interview above are preserved as history. The following later user requests supersede conflicting earlier requirements. Read these together with the current design.json.\n\n${session.changes.map(change => `### v${change.version}: ${change.request}\n\n${change.summary}`).join("\n\n")}\n\n### Current business rules\n\n${bullet(session.design?.businessRules ?? [])}\n`;
 }
 
@@ -31,6 +31,7 @@ export function writeChoice(session: Session) {
 }
 
 export function writeDesign(session: Session) {
+  writeRequirements(session);
   for (const document of designTextOutputs(session)) artifact(session, document.name, document.content, 4);
   artifact(session, "design.json", JSON.stringify(session.design, null, 2), 4);
   writeChangelog(session);

@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { AppError, type CallLog, type Session, type SessionSummary } from "./types";
 import { designTextOutputs } from "./design-documents";
+import { applyProvenanceToArtifacts } from "./provenance";
 
 const queues = new Map<string, Promise<unknown>>();
 const remote = () => Boolean(process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN);
@@ -28,6 +29,7 @@ export async function readSession(id: string): Promise<Session> {
       const artifact = session.artifacts[document.name];
       if (artifact) artifact.content = document.content;
     }
+    applyProvenanceToArtifacts(session);
     if (session.design && !session.designDraft && !session.completedStages.includes(4)) {
       session.completedStages.push(4);
       session.completedStages.sort((first, second) => first - second);
@@ -71,11 +73,12 @@ export async function saveSession(session: Session): Promise<void> {
   await fs.rename(temporary, target);
   const output = path.join(outputRoot(), session.id);
   await fs.mkdir(output, { recursive: true });
+  applyProvenanceToArtifacts(session);
   const expectedFiles = new Set([...Object.keys(session.artifacts), "llm-calls.json", "session.json"]);
   for (const name of await fs.readdir(output)) if (!expectedFiles.has(name) && /^[a-z][a-z0-9_.-]+$/.test(name)) await fs.unlink(path.join(output, name));
   for (const item of Object.values(session.artifacts)) {
     if (!/^[a-z][a-z0-9_.-]+$/.test(item.name)) throw new AppError("Invalid artifact filename.");
-    await fs.writeFile(path.join(output, item.name), item.content, "utf8");
+    await fs.writeFile(path.join(output, item.name), item.encoding === "base64" ? Buffer.from(item.content, "base64") : item.content, item.encoding === "base64" ? undefined : "utf8");
   }
   await fs.writeFile(path.join(output, "llm-calls.json"), JSON.stringify(session.logs, null, 2), "utf8");
   await fs.writeFile(path.join(output, "session.json"), JSON.stringify(session, null, 2), "utf8");

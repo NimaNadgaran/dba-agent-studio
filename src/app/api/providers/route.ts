@@ -5,6 +5,8 @@ import { apiKeysSchema, providerSchema, type Session } from "@/lib/types";
 import { callModel, listProviderModels, providerSecret } from "@/lib/provider";
 import { newSession } from "@/lib/workflow";
 import { saveProviderCheck } from "@/lib/store";
+import { saveKey } from "@/lib/key-store";
+import { credentialScope } from "@/lib/provider-catalog";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,6 +19,8 @@ export async function POST(request: NextRequest) {
   try {
     authorize(request);
     const body = await readBody(request, z.object({ action: z.enum(["models", "test"]), config: providerSchema, apiKeys: apiKeysSchema.optional() }));
+    const providedKey = body.apiKeys?.[credentialScope(body.config)] || Object.values(body.apiKeys ?? {})[0];
+    if (providedKey) await saveKey(credentialScope(body.config), providedKey);
     secret = providerSecret(body.config, body.apiKeys);
     if (body.action === "models") return NextResponse.json({ models: await listProviderModels(body.config, body.apiKeys) }, { headers: { "Cache-Control": "no-store" } });
     checkSession = newSession("Synthetic provider connection check. No user project data is sent.", body.config);

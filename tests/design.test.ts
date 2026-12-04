@@ -4,12 +4,71 @@ import { demoDesign } from "../src/lib/demo";
 import { generateSQL, mermaidDiagram, orderedTables, sqlLiteral, sqlType, validateDesign } from "../src/lib/design";
 import { designSchema, dbmsNames } from "../src/lib/types";
 import { validateSQL } from "../src/lib/validation";
+import { normalizeTable } from "../src/lib/design-generation";
 
 test("example satisfies canonical schema and integrity rules", () => {
   const design = designSchema.parse(demoDesign());
   assert.doesNotThrow(() => validateDesign(design));
   assert.equal(design.tables.length, 8);
   assert.ok(design.tables.every(table => table.rows.length >= 3));
+});
+
+test("seed repair handles duplicate key declarations, keywords inside literals and invalid parent references", () => {
+  const users = normalizeTable({
+    name: "users", purpose: "Accounts that can sign in and own records", columns: [
+      { name: "id", type: "uuid", nullable: false, description: "Account identifier" },
+      { name: "email", type: "string", nullable: false, description: "Unique login email" },
+    ], primaryKey: ["id"], unique: [["email"]], foreignKeys: [], checks: [], indexes: [{ name: "users_email_idx", columns: ["email"], unique: true }],
+    rows: [
+      { id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890", email: "a@example.org" },
+      { id: "b1b2c3d4-e5f6-7890-abcd-ef1234567890", email: "b@example.org" },
+      { id: "c1b2c3d4-e5f6-7890-abcd-ef1234567890", email: "c@example.org" },
+    ],
+  });
+  const doctors = normalizeTable({
+    name: "doctors", purpose: "Clinical profiles linked to accounts", columns: [
+      { name: "id", type: "uuid", nullable: false, description: "Doctor identifier" },
+      { name: "user_id", type: "uuid", nullable: false, description: "Owning account" },
+    ], primaryKey: ["id"], unique: [["user_id"]], foreignKeys: [{ columns: ["user_id"], refTable: "users", refColumns: ["id"], onDelete: "RESTRICT" }], checks: [], indexes: [],
+    rows: [
+      { id: "d1b2c3d4-e5f6-7890-abcd-ef1234567890", user_id: "f1b2c3d4-e5f6-7890-abcd-ef1234567890" },
+      { id: "e1b2c3d4-e5f6-7890-abcd-ef1234567890", user_id: "f2b2c3d4-e5f6-7890-abcd-ef1234567890" },
+      { id: "f1b2c3d4-e5f6-7890-abcd-ef1234567891", user_id: "f3b2c3d4-e5f6-7890-abcd-ef1234567890" },
+    ],
+  }, [users]);
+  const audit = normalizeTable({
+    name: "audit_logs", purpose: "Immutable history of record changes", columns: [
+      { name: "id", type: "uuid", nullable: false, description: "Log identifier" },
+      { name: "user_id", type: "uuid", nullable: false, description: "Acting account" },
+      { name: "action_type", type: "string", nullable: false, description: "Action performed" },
+    ], primaryKey: ["id"], unique: [], foreignKeys: [{ columns: ["user_id"], refTable: "users", refColumns: ["id"], onDelete: "RESTRICT" }], indexes: [],
+    checks: [{ name: "audit_logs_action_valid", expression: "action_type IN ('VIEW', 'CREATE', 'UPDATE', 'DELETE')" }],
+    rows: [
+      { id: "01b2c3d4-e5f6-7890-abcd-ef1234567890", user_id: String(users.rows[0].id), action_type: "VIEW" },
+      { id: "02b2c3d4-e5f6-7890-abcd-ef1234567890", user_id: String(users.rows[1].id), action_type: "UPDATE" },
+      { id: "03b2c3d4-e5f6-7890-abcd-ef1234567890", user_id: String(users.rows[2].id), action_type: "DELETE" },
+    ],
+  }, [users]);
+  const patients = normalizeTable({
+    name: "patients", purpose: "People receiving clinical care", columns: [
+      { name: "id", type: "uuid", nullable: false, description: "Patient identifier" },
+      { name: "email", type: "string", nullable: false, description: "Contact email" },
+    ], primaryKey: ["id"], unique: [["email"]], foreignKeys: [], indexes: [],
+    checks: [{ name: "patients_email_check", expression: "email IS NOT NULL AND char_length(email) > 0" }],
+    rows: [
+      { id: "11b2c3d4-e5f6-7890-abcd-ef1234567890", email: "p1@example.org" },
+      { id: "12b2c3d4-e5f6-7890-abcd-ef1234567890", email: "p2@example.org" },
+      { id: "13b2c3d4-e5f6-7890-abcd-ef1234567890", email: "p3@example.org" },
+    ],
+  });
+  assert.equal(new Set(users.rows.map(row => row.email)).size, 3);
+  assert.ok(doctors.rows.every(row => users.rows.some(user => user.id === row.user_id)));
+  assert.ok(patients.checks[0].expression.includes("length("));
+  const design = designSchema.parse({
+    name: "Clinic", overview: "A clinic registry used to verify seed repair behavior.",
+    tables: [users, doctors, audit, patients], assumptions: [], businessRules: [], security: [], denormalizations: [],
+  });
+  assert.doesNotThrow(() => validateDesign(design));
 });
 
 test("compiler covers all four dialects with consistent tables and FK ordering", () => {
@@ -79,6 +138,15 @@ test("Mermaid contains all canonical tables and relations", () => {
   assert.ok(source.startsWith("erDiagram"));
   for (const table of design.tables) { assert.ok(source.includes(`${table.name} {`)); for (const key of table.foreignKeys) { const optional = key.columns.some(name => table.columns.find(column => column.name === name)?.nullable); assert.ok(source.includes(`${key.refTable} ${optional ? "|o" : "||"}--o{ ${table.name}`)); } }
   assert.equal(sqlType({ name: "amount", type: "decimal", nullable: false, description: "Amount" }, "PostgreSQL"), "DECIMAL(12,2)");
+});
+
+test("conceptual Mermaid keeps keys while logical Mermaid keeps descriptive columns", () => {
+  const design = demoDesign();
+  const conceptual = mermaidDiagram(design, undefined, "conceptual");
+  const logical = mermaidDiagram(design, "PostgreSQL", "logical");
+  assert.ok(conceptual.includes("preferred_space_id"));
+  assert.ok(!conceptual.includes("email"));
+  assert.ok(logical.includes("email"));
 });
 
 test("real execution catches violated business CHECK constraints", async () => {

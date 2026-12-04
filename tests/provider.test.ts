@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { z } from "zod";
 import { callModel, environmentConfig, listProviderModels, providerReady, providerSecret } from "../src/lib/provider";
 import { normalizeApiKey, credentialScope, presetConfig } from "../src/lib/provider-catalog";
-import { agentConfigsSchema } from "../src/lib/types";
+import { agentConfigsSchema, choiceSchema } from "../src/lib/types";
 import { demoAnswers, draftInterviewAnswers, newSession, transition } from "../src/lib/workflow";
 import { demoChoice, demoDesign } from "../src/lib/demo";
 import type { Design, Session } from "../src/lib/types";
@@ -122,11 +122,12 @@ test("catalog supports anonymous free models but rejects paid models in free pre
   assert.throws(() => agentConfigsSchema.parse({ nonexistent: presetConfig("kilo") }));
 });
 
-test("fresh installations default to a real anonymous model and retain explicit offline mode", () => {
+test("fresh installations default to the GapGPT endpoint and retain explicit offline mode", () => {
   const previous = { provider: process.env.LLM_PROVIDER, model: process.env.LLM_MODEL, url: process.env.LLM_BASE_URL };
   try {
     delete process.env.LLM_PROVIDER; delete process.env.LLM_MODEL; delete process.env.LLM_BASE_URL;
-    assert.deepEqual(environmentConfig(), presetConfig("kilo"));
+    assert.deepEqual(environmentConfig(), presetConfig("gapgpt"));
+    assert.equal(environmentConfig().baseUrl, "https://api.gapgpt.ir/v1");
     process.env.LLM_PROVIDER = "demo";
     assert.equal(newSession("").mode, "demo");
     process.env.LLM_PROVIDER = "compatible"; process.env.LLM_BASE_URL = "https://other.example.org/v1";
@@ -160,9 +161,9 @@ test("model discovery uses the adapter and returns bounded distinct identifiers"
   } finally { await provider.close(); }
 });
 
-test("each live stage uses its selected provider and key without saving secrets", async () => {
-  const first = await mockProvider([{ result: "intake" }]);
-  const second = await mockProvider([{ result: "design" }]);
+test("one workspace configuration is used by every live stage and per-stage overrides are cleared", async () => {
+  const first = await mockProvider([{ result: "intake" }, { result: "design" }]);
+  const second = await mockProvider([{ result: "unused" }]);
   try {
     const config = { provider: "compatible" as const, model: "first-model", baseUrl: first.url };
     const alternate = { provider: "compatible" as const, model: "second-model", baseUrl: second.url };
@@ -170,18 +171,53 @@ test("each live stage uses its selected provider and key without saving secrets"
     const apiKeys = { [credentialScope(config)]: "private-first-key", [credentialScope(alternate)]: "private-second-key" };
     await callModel(session, "intake", z.object({ result: z.string() }), {}, apiKeys);
     await callModel(session, "design", z.object({ result: z.string() }), {}, apiKeys);
-    assert.equal(first.calls[0].authorization, "Bearer private-first-key");
-    assert.equal(second.calls[0].authorization, "Bearer private-second-key");
-    assert.equal(second.calls[0].body.model, "second-model");
-    assert.equal(session.logs[1].model, "second-model");
+    assert.equal(first.calls.length, 2);
+    assert.equal(second.calls.length, 0);
+    assert.equal(first.calls[1].authorization, "Bearer private-first-key");
+    assert.equal(first.calls[1].body.model, "first-model");
+    assert.equal(session.logs[1].model, "first-model");
     assert.equal(session.logs[1].resolvedModel, "resolved-mock-model");
     assert.ok(!JSON.stringify(session).includes("private-first-key"));
     assert.ok(!JSON.stringify(session).includes("private-second-key"));
     await transition(session, { action: "config", agentConfigs: { interview: alternate } });
-    assert.equal(session.agentConfigs?.design, undefined);
-    assert.equal(session.agentConfigs?.interview?.model, "second-model");
+    assert.deepEqual(session.agentConfigs, {});
     await assert.rejects(() => transition(session, { action: "config", agentConfigs: { design: { provider: "demo", model: "", baseUrl: "" } } }), /live providers/);
   } finally { await first.close(); await second.close(); }
+});
+
+test("per-table design retries with a larger budget after a validation failure", async () => {
+  const provider = await mockProvider([{ table: { name: "users" } }, { table: { name: "users", ok: true } }]);
+  try {
+    const session = newSession("A clinic network records staff accounts, roles and access history.", { provider: "compatible", model: "mock-table", baseUrl: provider.url });
+    const schema = z.object({ table: z.object({ name: z.string(), ok: z.boolean().optional() }) });
+    const result = await callModel(session, "design", schema, {}, "synthetic-key", value => {
+      if (!value.table.ok) throw new Error("Seed row is missing users.password_hash.");
+    }, { prompt: "design-table", label: "design table users" });
+    assert.equal(result.table.ok, true);
+    assert.equal(provider.calls.length, 2);
+    assert.equal(provider.calls[0].body.max_tokens, 8192);
+    assert.equal(provider.calls[1].body.max_tokens, 16384);
+    assert.match(session.logs[0].error || "", /Seed row is missing users\.password_hash/);
+    assert.equal(session.logs[1].status, "success");
+  } finally { await provider.close(); }
+});
+
+test("selection retries with a larger output budget after a length truncation", async () => {
+  const provider = await mockProvider([
+    { mockFinishReason: "length", mockContent: { selected: "PostgreSQL", rationale: "The response was cut off before the comparison array was complete." } },
+    demoChoice,
+  ]);
+  try {
+    const session = newSession("Design a coworking platform for members, spaces, bookings and billing.", { provider: "compatible", model: "mock-selection", baseUrl: provider.url });
+    const result = await callModel(session, "selection", choiceSchema, { brief: session.description, requirements: "Members book rooms; staff manage bookings and invoices." }, "synthetic-key");
+    assert.equal(result.selected, demoChoice.selected);
+    assert.equal(provider.calls.length, 2);
+    assert.equal(provider.calls[0].body.max_tokens, 2048);
+    assert.equal(provider.calls[1].body.max_tokens, 4096);
+    assert.equal(session.logs[0].status, "error");
+    assert.match(session.logs[0].error || "", /2048-token output cap/);
+    assert.equal(session.logs[1].status, "success");
+  } finally { await provider.close(); }
 });
 
 test("automatic repair is bounded, records real failure, and requires fresh approval", async () => {
@@ -203,21 +239,19 @@ test("automatic repair is bounded, records real failure, and requires fresh appr
 
 test("live stage transitions use the configured adapter instead of the offline fixture", async () => {
   const intake = { title: "Wildlife rehabilitation", summary: "A wildlife rehabilitation centre records animals, habitats, and care observations for rescued birds and mammals.", actors: ["Rehabilitation staff"], entities: ["Animals", "Care records"], processes: ["Admit a rescued animal"], risks: ["Clarify release dates"] };
-  const initial = { ready: false, rationale: "Clarify all requirement categories before creating a rescue register.", summary: "", questions: ["Entities & attributes", "Relationships & cardinality", "Volume & growth", "Queries & reporting", "Transactions & concurrency", "Security & privacy", "Business rules"].map((category, index) => ({ id: `wildlife_${index}`, category, question: `What are the wildlife centre's requirements for ${category.toLowerCase()}?`, hint: "Describe the rescue workflow." })) };
-  const followup = { ready: false, rationale: "The animal transfer answer needs a retention clarification.", summary: "Animal admission and care events require history.", questions: [{ id: "retention", category: "Business rules", question: "You retain care events: should release anonymize the reporter or delete the event?", hint: "Clarify audit retention." }] };
-  const ready = { ready: true, rationale: "All categories and the targeted retention follow-up are answered.", summary: "Rescued animals have unique case numbers, a species and an admission date. Care observations are retained for audit, staff access is restricted, volumes are low, and concurrent writes are rare. Use an offline SQLite database for this single workstation.", questions: [] };
-  const provider = await mockProvider([intake, initial, followup, ready]);
+  const provider = await mockProvider([intake]);
   try {
     const session = newSession("Design a wildlife rehabilitation register, not a coworking system. Track rescued animals and their retained care history.", { provider: "ollama", model: "mock-wildlife", baseUrl: provider.url });
     await transition(session, { action: "intake" });
     assert.equal(session.title, "Wildlife rehabilitation"); assert.ok(session.description.includes("wildlife"));
-    const answers = Object.fromEntries(initial.questions.map(question => [question.id, "Rescued animals and staff care events, retained for audit after release."]));
+    const answers = Object.fromEntries(session.interview.pending.map(question => [question.id, "Rescued animals and staff care events, retained for audit after release."]));
     await transition(session, { action: "interview", answers }); assert.equal(session.interview.ready, false);
-    await transition(session, { action: "interview", answers: { retention: "Retain all care events and use pseudonymous reporter IDs." } });
-    assert.equal(session.interview.ready, true); assert.equal(session.logs.length, 4);
+    await transition(session, { action: "interview", answers: Object.fromEntries(session.interview.pending.map(question => [question.id, "Retain all care events and use pseudonymous reporter IDs."])) });
+    assert.equal(session.interview.ready, true); assert.equal(session.logs.length, 1);
     assert.ok(session.logs.every(log => log.provider === "ollama"));
     assert.ok(!session.artifacts["intake.md"].content.includes("Lumina"));
-    assert.ok(JSON.stringify(provider.calls[2].body).includes(answers.wildlife_0));
+    assert.equal(provider.calls.length, 1);
+    assert.ok(Object.values(session.interview.rounds[0].answers).every(value => value.length > 0));
   } finally { await provider.close(); }
 });
 
@@ -306,5 +340,37 @@ test("stage 4 resumes a saved draft, builds tables in dependency waves, and comp
     assert.ok(session.completedStages.includes(4));
     assert.equal(session.stage, 5);
     for (const name of ["conceptual-model.md", "logical-schema.md", "normalization.md", "assumptions.md", "design.json"]) assert.ok(session.artifacts[name], name);
+  } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+
+test("stage 4 repairs duplicate seed keys and normalizes SQL type aliases", async () => {
+  const table = {
+    name: "users", purpose: "Registered members of the workspace", columns: [
+      { name: "id", type: "int", nullable: false, description: "Member identifier" },
+      { name: "email", type: "varchar", length: 120, nullable: false, description: "Unique member email" },
+    ],
+    primaryKey: ["id"], unique: [["email"]], foreignKeys: [], checks: [], indexes: [{ name: "users_email_idx", columns: ["email"], unique: true }],
+    rows: [{ id: 1, email: "member@example.org" }, { id: 2, email: "member@example.org" }, { id: 3, email: "member@example.org" }],
+  };
+  const server: Server = createServer(async (request, response) => {
+    for await (const _chunk of request) { /* consume body */ }
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ model: "mock-design", choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ table }) } }] }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as { port: number };
+  try {
+    const session = designSession(`http://127.0.0.1:${address.port}/v1`);
+    session.interview.summary = "Members register with a unique email address.";
+    session.designDraft = {
+      plan: { name: "Member directory", overview: "A small member registry used to test seed repair.", tables: [{ name: "users", purpose: "Registered members", dependsOn: [] }], assumptions: [], businessRules: [], security: [], denormalizations: [] },
+      tables: [],
+    };
+    await transition(session, { action: "design", apiKey: "synthetic-key" });
+    const saved = session.design!.tables[0];
+    assert.equal(saved.columns[0].type, "integer");
+    assert.equal(saved.columns[1].type, "string");
+    assert.equal(new Set(saved.rows.map(row => row.email)).size, 3);
+    assert.ok(saved.functionalDependencies.length > 0);
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });

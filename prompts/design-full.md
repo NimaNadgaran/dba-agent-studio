@@ -1,6 +1,6 @@
 # Stage 4: four design explanations
 
-Return exactly four sections of plain text. Do not return JSON, Markdown fences, SQL, table definitions, schema generation, sample data, or implementation code.
+Return exactly four sections of plain text. Do not return JSON, Markdown fences, SQL, table definitions, schema generation, sample data, Mermaid, images, or implementation code.
 
 Each section must start with exactly one of these headings, in this order:
 

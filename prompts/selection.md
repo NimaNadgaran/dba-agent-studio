@@ -1,16 +1,16 @@
 # Stage 3: choose a relational DBMS
 
-Input: brief and consolidated requirements, with all interview answers.
-Output JSON:
+Input: the brief and consolidated interview requirements.
+Output: one JSON object:
 {
   "selected": "PostgreSQL",
-  "rationale": "At least 30 characters explaining the decision against ACTUAL requirements",
+  "rationale": "At least 30 characters explaining the choice against ACTUAL requirements",
   "comparison": [
-    {"dbms":"PostgreSQL","score":9,"strengths":"Workload-specific benefits","tradeoffs":"Real drawbacks","verdict":"Selected or concrete rejection reason"},
+    {"dbms":"PostgreSQL","score":9,"strengths":"Workload-specific benefit","tradeoffs":"Real drawback","verdict":"Selected or concrete rejection reason"},
     {"dbms":"MySQL","score":7,"strengths":"...","tradeoffs":"...","verdict":"..."},
     {"dbms":"SQLite","score":5,"strengths":"...","tradeoffs":"...","verdict":"..."},
     {"dbms":"SQL Server","score":6,"strengths":"...","tradeoffs":"...","verdict":"..."}
   ]
 }
 
-All four DBMSs must appear exactly once. MySQL includes compatible MariaDB deployments. Scores are qualitative fit judgments, not invented benchmark results. Consider concurrency, hosting, deployment, constraints, reporting, operational complexity, existing ecosystem, and budget. An embedded, single-user/offline app often favors SQLite; a Microsoft-centric enterprise might favor SQL Server. Do not always choose PostgreSQL. Do not prematurely generate SQL.
+Return compact JSON only, with no reasoning, commentary, or text outside the object. Keep the entire response under 500 tokens. Keep the rationale under 60 words and each strengths, tradeoffs, and verdict field under 20 words. Include all four supported DBMSs exactly once; MySQL covers MariaDB. Scores are qualitative fit judgments, not invented benchmarks. Judge against the gathered requirements: concurrency, volume, hosting, deployment, constraints, reporting, operational complexity, existing ecosystem, and budget. Explain why the other options are rejected. Do not default to PostgreSQL; choose the best fit. Do not generate SQL or design files yet.

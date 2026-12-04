@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { artifact, designFileNames, writeChangelog, writeChoice, writeDesign, writeIntake, writeRequirements, writeValidation } from "./artifacts";
+import { artifact, binaryArtifact, designFileNames, writeChangelog, writeChoice, writeDesign, writeGenerationLog, writeIntake, writeRequirements, writeValidation } from "./artifacts";
 import { demoAnswers, demoBrief, demoChoice, demoDesign, demoFollowups, demoIntake, demoQuestions } from "./demo";
-import { generateSQL, validateDesign } from "./design";
+import { generateSQL, mermaidDiagram, validateDesign } from "./design";
 import { advanceDesign } from "./design-generation";
+import { diagramAgentInput, diagramArtifactNames, diagramSchema, validateMermaid } from "./diagram-contract";
+import { renderMermaidPng } from "./diagram";
 import { callModel, environmentConfig, recordDemo } from "./provider";
-import { AppError, categories, choiceSchema, designSchema, intakeSchema, interviewSchema, type AgentConfigs, type ApiKeys, type Design, type ProviderConfig, type Session, type Stage } from "./types";
+import { recordProvenance } from "./provenance";
+import { AppError, categories, choiceSchema, designSchema, intakeSchema, type AgentConfigs, type ApiKeys, type Design, type DiagramKind, type ProviderConfig, type Question, type Session, type Stage } from "./types";
 import { validateSQL } from "./validation";
 
 export function newSession(description: string, config?: ProviderConfig, agentConfigs?: AgentConfigs): Session {
@@ -24,17 +27,33 @@ function requireState(condition: unknown, message: string): asserts condition { 
 function invalidate(session: Session) {
   session.approvedAt = undefined;
   session.validation = undefined;
-  for (const name of ["schema.sql", "seed.sql", "validation.md"]) delete session.artifacts[name];
+  for (const name of ["schema.sql", "seed.sql", "validation.md", ...Object.values(diagramArtifactNames).flatMap(item => [item.source, item.image])]) delete session.artifacts[name];
   session.completedStages = session.completedStages.filter(stage => stage < 5);
   session.stage = 5;
 }
 const context = (session: Session) => ({ brief: session.description, intake: session.intake, interview: session.interview, choice: session.choice, revisions: session.changes, currentBusinessRules: session.design?.businessRules });
+const initialQuestions: Question[] = [
+  { id: "entities", category: categories[0], question: "What records do you need to keep, and which fields are required?", hint: "Include identifiers and required fields." },
+  { id: "relationships", category: categories[1], question: "How are the records linked, and which links are optional?", hint: "For each link, say whether it connects one record or many." },
+  { id: "volume", category: categories[2], question: "How much data do you expect now and over time?", hint: "An estimate or ‘unknown’ is fine." },
+  { id: "queries", category: categories[3], question: "Which searches, reports, and updates matter most?", hint: "List the most common operations." },
+  { id: "transactions", category: categories[4], question: "Can people update the same records at once, and which changes must succeed together?", hint: "Describe what should happen if two updates conflict." },
+  { id: "security", category: categories[5], question: "Who can view or change sensitive data, and how long should it be kept?", hint: "Name any known access and retention rules." },
+  { id: "rules", category: categories[6], question: "Which rules must the system always enforce?", hint: "Consider uniqueness, allowed values, and deletion rules." },
+];
+
+export function saveInterviewDraft(session: Session, answers: Record<string, string>) {
+  if (session.stage !== 2 || session.interview.ready) return;
+  session.interview.draftAnswers = Object.fromEntries(session.interview.pending
+    .filter(question => Object.hasOwn(answers, question.id))
+    .map(question => [question.id, answers[question.id]]));
+}
 const revisedSchema = z.object({ design: designSchema, selected: choiceSchema.shape.selected, summary: z.string().min(10), rationale: z.string().min(30), comparison: choiceSchema.shape.comparison });
 function validateChoice(choice: z.infer<typeof choiceSchema>) {
   if (new Set(choice.comparison.map(item => item.dbms)).size !== 4) throw new AppError("DBMS comparison must contain all four distinct options.");
 }
 
-export type WorkflowAction = { action: "intake" | "interview" | "selection" | "design" | "revision" | "approve" | "sql" | "config"; answers?: Record<string, string>; request?: string; config?: ProviderConfig; apiKey?: string; apiKeys?: ApiKeys; agentConfigs?: AgentConfigs };
+export type WorkflowAction = { action: "intake" | "interview" | "selection" | "design" | "revision" | "diagram" | "approve" | "sql" | "config"; answers?: Record<string, string>; request?: string; diagram?: DiagramKind; config?: ProviderConfig; apiKey?: string; apiKeys?: ApiKeys; agentConfigs?: AgentConfigs };
 
 export async function draftInterviewAnswers(session: Session, existing: Record<string, string> = {}, apiKeys?: string | ApiKeys): Promise<Record<string, string>> {
   requireState(session.completedStages.includes(1) && !session.interview.ready && session.interview.pending.length, "Complete intake first; automatic answers are only available during an unfinished interview.");
@@ -46,7 +65,7 @@ export async function draftInterviewAnswers(session: Session, existing: Record<s
     recordDemo(session, "interview", { phase: "autofill", questions, existingAnswers: existing }, { answers });
     return answers;
   }
-  const result = await callModel(session, "interview", z.object({ answers: z.array(z.object({ id: z.string().min(1).max(60), answer: z.string().trim().min(2).max(12000) })).min(1).max(14) }), { ...context(session), phase: "autofill", questions, existingAnswers: answers }, apiKeys, draft => {
+  const result = await callModel(session, "interview", z.object({ answers: z.array(z.object({ id: z.string().min(1).max(60), answer: z.string().trim().min(2).max(12000) })).min(1).max(14) }), { phase: "autofill", brief: session.description, questions: questions.map(({ id, question }) => ({ id, question })), existingAnswers: answers, priorAnswers: session.interview.rounds.flatMap(round => Object.values(round.answers)) }, apiKeys, draft => {
     if (draft.answers.length !== questions.length || new Set(draft.answers.map(answer => answer.id)).size !== questions.length || draft.answers.some(answer => !questions.some(question => question.id === answer.id))) throw new AppError("Automatic answers must match each unanswered question exactly once.");
   });
   for (const answer of result.answers) answers[answer.id] = answer.answer;
@@ -54,11 +73,22 @@ export async function draftInterviewAnswers(session: Session, existing: Record<s
 }
 
 export async function transition(session: Session, action: WorkflowAction): Promise<Session> {
+  const logStart = session.logs.length;
+  const startedAt = new Date().toISOString();
+  try {
+    return await applyTransition(session, action);
+  } finally {
+    recordProvenance(session, logStart, startedAt);
+    writeGenerationLog(session);
+  }
+}
+
+async function applyTransition(session: Session, action: WorkflowAction): Promise<Session> {
   const demo = session.mode === "demo";
   const apiKey = action.apiKeys ?? action.apiKey;
   if (action.agentConfigs) {
     if (demo || Object.values(action.agentConfigs).some(config => config?.provider === "demo")) throw new AppError("Agent overrides require a live workspace and live providers.");
-    session.agentConfigs = action.agentConfigs;
+    session.agentConfigs = {};
   }
   if (action.action === "config") {
     if (!action.config && !action.agentConfigs) throw new AppError("Missing provider configuration.");
@@ -70,9 +100,7 @@ export async function transition(session: Session, action: WorkflowAction): Prom
     requireState(!session.completedStages.includes(1), "Intake is already complete. Create a new workspace for a different brief.");
     if (session.description.trim().length < 30) throw new AppError("Describe your system in at least 30 characters.");
     const intake = demo ? structuredClone(demoIntake) : await callModel(session, "intake", intakeSchema, { description: session.description }, apiKey);
-    const initial = demo ? { ready: false, questions: demoQuestions, rationale: "All seven requirement dimensions need confirmation.", summary: "" } : await callModel(session, "interview", interviewSchema, { phase: "initial", brief: session.description, intake, rounds: [] }, apiKey, result => {
-      if (result.ready || categories.some(category => !result.questions.some(question => question.category === category)) || new Set(result.questions.map(question => question.id)).size !== result.questions.length) throw new AppError("Initial interview must cover all seven categories with distinct question IDs.");
-    });
+    const initial = { ready: false, questions: demo ? demoQuestions : structuredClone(initialQuestions), rationale: "Confirm the requirements and note any unknowns.", summary: "" };
     if (demo) { recordDemo(session, "intake", session.description, intake); recordDemo(session, "interview", { phase: "initial" }, initial); }
     session.intake = intake;
     session.title = intake.title;
@@ -86,19 +114,26 @@ export async function transition(session: Session, action: WorkflowAction): Prom
     for (const question of session.interview.pending) if (!answers[question.id] || answers[question.id].trim().length < 2) throw new AppError(`Please answer: ${question.question}`);
     const round = { questions: session.interview.pending, answers: Object.fromEntries(session.interview.pending.map(question => [question.id, answers[question.id].trim()])), at: new Date().toISOString() };
     const rounds = [...session.interview.rounds, round];
-    const next = demo ? rounds.length === 1 ? { ready: false, questions: demoFollowups, rationale: "Your concurrency and retention answers need a targeted follow-up before the design can be trusted.", summary: Object.values(round.answers).join("\n\n") } : { ready: true, questions: [], rationale: "All seven dimensions are covered. Follow-up confirmed half-open booking intervals, per-space transaction locks, membership exclusivity, UTC, and privacy-preserving invoice retention.", summary: rounds.flatMap(item => Object.values(item.answers)).join("\n\n") } : await callModel(session, "interview", interviewSchema, { ...context(session), phase: "evaluate", rounds }, apiKey, result => {
-      if (rounds.length < 2 && result.ready) throw new AppError("At least one adaptive follow-up round is mandatory. Return specific follow-up questions based on the first answers.");
-      if (result.ready && (result.questions.length || result.summary.length < 80)) throw new AppError("A completed interview needs a consolidated summary and no pending questions.");
-      if (!result.ready && !result.questions.length) throw new AppError("An incomplete interview needs follow-up questions.");
-      if (new Set(result.questions.map(question => question.id)).size !== result.questions.length) throw new AppError("Follow-up question IDs must be unique.");
-    });
+    const ready = rounds.length >= 2;
+    const gap = session.intake?.risks[0];
+    const questions: Question[] = ready ? [] : demo ? demoFollowups : [{
+      id: "confirm_open_requirements", category: categories[6],
+      question: "What open requirements or edge cases should the design account for?",
+      hint: gap ? `One intake concern: ${gap} Correct it if needed, or say “none”.` : "Correct or clarify earlier answers, or say “none”.",
+    }];
+    const next = {
+      ready, questions,
+      rationale: ready ? "Both rounds are recorded. Unspecified details remain open or need documented assumptions." : "Review the remaining gaps and clarify anything the design should account for.",
+      summary: rounds.flatMap(item => item.questions.map(question => `${question.category} — ${question.question}\n${item.answers[question.id]}`)).join("\n\n"),
+    };
     if (demo) recordDemo(session, "interview", { rounds }, next);
     session.interview = { rounds, pending: next.questions, ready: next.ready, summary: next.summary, rationale: next.rationale };
     writeRequirements(session);
     if (next.ready) complete(session, 2, 3);
   } else if (action.action === "selection") {
     requireState(session.interview.ready && !session.choice, "Finish the interview before choosing a DBMS; use revisions to change an existing choice.");
-    const choice = demo ? structuredClone(demoChoice) : await callModel(session, "selection", choiceSchema, context(session), apiKey, validateChoice);
+    const selectionInput = { brief: session.description, requirements: session.interview.summary.slice(0, 6000) };
+    const choice = demo ? structuredClone(demoChoice) : await callModel(session, "selection", choiceSchema, selectionInput, apiKey, validateChoice);
     if (demo) recordDemo(session, "selection", context(session), choice);
     session.choice = choice;
     writeChoice(session); complete(session, 3, 4);
@@ -147,6 +182,23 @@ export async function transition(session: Session, action: WorkflowAction): Prom
     session.designVersion += 1;
     session.changes.push({ version: session.designVersion, at: new Date().toISOString(), request: action.request, summary: revision.summary, files: ["requirements.md", "dbms-choice.md", ...designFileNames, "schema.sql (invalidated)", "seed.sql (invalidated)", "validation.md (invalidated)"] });
     invalidate(session); writeRequirements(session); writeChoice(session); writeDesign(session);
+  } else if (action.action === "diagram") {
+    requireState(session.design && session.choice, "Generate a design before drawing a diagram.");
+    const kind = action.diagram;
+    if (!kind || !(kind in diagramArtifactNames)) throw new AppError("Choose the conceptual or logical diagram.");
+    const names = diagramArtifactNames[kind];
+    let source: string;
+    if (demo) {
+      source = validateMermaid(mermaidDiagram(session.design, kind === "logical" ? session.choice.selected : undefined, kind));
+      recordDemo(session, "diagram", { kind, design: session.design.name }, { mermaid: source });
+    } else {
+      const result = await callModel(session, "diagram", diagramSchema, diagramAgentInput(session.design, kind, session.choice.selected), apiKey, value => { validateMermaid(value.mermaid); }, { prompt: "diagram", label: "draw " + kind + " diagram" });
+      source = validateMermaid(result.mermaid);
+    }
+    const png = await renderMermaidPng(source);
+    artifact(session, names.source, source, 4);
+    binaryArtifact(session, names.image, png, "image/png", 4);
+    writeDesign(session);
   } else if (action.action === "approve") {
     requireState(session.design && session.choice && !session.approvedAt, "Generate and review the design before approving it.");
     session.approvedAt = new Date().toISOString();

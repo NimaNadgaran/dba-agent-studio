@@ -1,10 +1,10 @@
 # Canonical design JSON contract
 
-Return a single JSON object with exactly the following structure. This model is compiled into ALL design documents and dialect-specific SQL; do not return independently authored files.
+Return exactly one JSON object with this structure. It is the single source for conceptual-model.md, logical-schema.md, normalization.md, assumptions.md, schema.sql, and seed.sql. Do not return those files separately.
 
 {
   "name": "System name",
-  "overview": "At least 30 characters of architecture explanation",
+  "overview": "Architecture summary, at least 30 characters",
   "tables": [{
     "name": "lowercase_snake_case",
     "purpose": "Purpose, at least 10 characters",
@@ -23,24 +23,39 @@ Return a single JSON object with exactly the following structure. This model is 
     "checks": [{"name":"table_named_check","expression":"amount >= 0"}],
     "indexes": [{"name":"table_lookup_idx","columns":["status"],"unique":false}],
     "functionalDependencies": ["id -> all non-key attributes", "email -> id and other attributes"],
-    "normalization": "Explicit 1NF, 2NF, and 3NF analysis based on actual candidate keys and dependencies, at least 20 characters",
+    "normalization": "Explicit 1NF, 2NF, and 3NF analysis from actual candidate keys and dependencies, at least 20 characters",
     "rows": [{"id":1,"email":"alex@example.org"},{"id":2,"email":"maya@example.org"},{"id":3,"email":"sam@example.org"}]
   }],
-  "assumptions": ["Explicit, reviewable assumptions and remaining ambiguities"],
-  "businessRules": ["Every user business rule and precisely where enforced: SQL constraint or application/transaction policy"],
-  "security": ["Roles, access boundaries, privacy, retention, and sensitive-data handling; never seed plaintext passwords"],
-  "denormalizations": ["Each deliberate departure from 3NF with a workload-specific justification and consistency policy; empty when none"]
+  "assumptions": ["Reviewable assumption or unresolved ambiguity"],
+  "businessRules": ["Each user rule and where it is enforced: SQL constraint or application/transaction policy"],
+  "security": ["Roles, access boundaries, privacy, retention, and sensitive-data handling"],
+  "denormalizations": ["Each deliberate 3NF departure with workload justification and consistency policy; empty when none"]
 }
 
-- Names are ASCII lowercase identifiers, begin with a letter, contain only letters/digits/underscores, maximum 48 characters. Avoid SQL reserved words for columns used in checks. All index names must be globally unique. CHECK constraint names should be globally unique too.
-- Supported abstract column types: integer, bigint, string, text, decimal, boolean, date, timestamp, uuid, json. Use string with length (default 255); decimal with precision/scale (default 12,2). Optional literal default can be a scalar or null, NOT an SQL expression. Omit length/precision/scale when inapplicable. Timestamps are ISO strings, decimals numeric values, booleans JSON booleans, JSON values serialized strings. IDs must be explicit safe integers or UUID strings; the compiler does NOT allocate auto-increment IDs.
-- Every table needs a non-null primary key, at least 3 meaningful sample rows, and all the listed arrays (empty arrays are fine). Maximum 30 tables / 50 columns per table / 30 sample rows per table. Preserve every explicit entity, attribute, and rule from requirements. Never compress an entire complex domain into a generic records table.
-- Model many-to-many links with an associative table and a composite primary/unique key. Use FK column lists to support composite references; referenced columns must form a declared primary or unique key. FK types and lengths must exactly match their referenced types. SET NULL requires nullable columns.
-- Use sensible deletion actions; do not cascade-delete retained financial or historical evidence. Avoid cyclic foreign-key graphs; model lifecycle links through nullable associations or dedicated link tables. Do not add redundant transitive attributes.
-- Declare indexes that support actual query patterns. The compiler automatically adds FK indexes missing leading-column coverage.
-- CHECK expressions must use portable scalar predicates with unquoted snake_case columns, SQL single-quoted string literals, comparisons, AND/OR/NOT, IN, IS NULL, arithmetic, and optional COALESCE/ABS/LOWER/UPPER only. Never use subqueries, DDL, semicolons, comments, vendor-specific functions, external functions, or procedural SQL. For boolean checks use 0/1 only when appropriate to target DBMS; prefer no raw boolean check because the compiler enforces the abstract boolean domain.
-- Seed all required attributes, unique/composite keys, FK values, checks, and sensible timestamp ordering. Parent rows must exist. Include junction links, optional nulls, multiple valid statuses, distinct users, and important boundary cases. Do not use test1/test2 or empty placeholders. Null is different from an omitted default. Use ISO dates. Values must match types. Do not manufacture credentials.
-- Rules involving overlapping date ranges, aggregate balances, capacity across rows, authorization, or concurrent writes need explicit transaction/locking/application enforcement unless a correctly modeled SQL constraint can handle them. Do NOT falsely claim that a row-level CHECK prevents double booking or enforces totals across tables.
-- State semantically meaningful functional dependencies and analyze candidate keys. Surrogate keys alone do not demonstrate normalization. Enumerations are CHECK-constrained or reference tables; do not duplicate mutable labels as key attributes.
-- Cross-check every prose claim against the actual model before returning it. Do not say that a UNIQUE-constrained email lacks uniqueness validation. Distinguish application format validation from database uniqueness enforcement. Preserve explicitly requested date-only fields as date, not timestamp. SQLite VARCHAR(n) limits are enforced by compiler-added length CHECKs, not by the type declaration alone.
-- For SQL Server avoid multiple cascade paths. For MySQL target 8.0.16+ / MariaDB with enforced CHECK support. Export assumes a pre-existing empty database; no privileged CREATE DATABASE or USE statements.
+Completeness and model quality
+- Cover every confirmed entity, attribute, relationship, cardinality, and business rule. Never compress a domain into a generic records table. Put genuinely unresolved items in assumptions.
+- Reach at least 3NF or justify each departure. Base normalization on real candidate keys and dependencies; a surrogate key alone does not prove 3NF. Enumerations are CHECK-constrained columns or lookup tables, and mutable labels are not duplicated as keys.
+- Model many-to-many links with an associative table and a composite primary or unique key. Keep FK types and lengths identical to the referenced columns; referenced columns must be a declared primary or unique key. Avoid cyclic FK graphs; model lifecycle links with nullable associations or link tables.
+- Use sensible ON DELETE behavior. Do not cascade-delete retained financial or historical evidence. Do not add redundant transitive attributes.
+
+Naming and types
+- Identifiers are ASCII lowercase, start with a letter, contain only letters/digits/underscores, and are at most 48 characters. Avoid SQL reserved words. Index and CHECK names must be globally unique.
+- Supported types: integer, bigint, string, text, decimal, boolean, date, timestamp, uuid, json. String length defaults to 255; decimal precision/scale default to 12,2. Omit inapplicable fields. A default is a literal scalar or null, never an SQL expression.
+- Timestamps are ISO strings, decimals numeric values, booleans JSON booleans, and json values serialized strings. IDs are explicit safe integers or UUID strings; the compiler does not allocate auto-increment IDs. Preserve an explicitly requested date-only field as date.
+- Limits: 30 tables, 50 columns per table, 30 sample rows per table.
+
+Keys and constraints
+- Every table needs a non-null primary key. Unique keys are arrays of column-name arrays. Every listed array must be present; empty arrays are allowed.
+- CHECK expressions use portable scalar predicates on unquoted snake_case columns, with SQL single-quoted strings, comparisons, AND/OR/NOT, IN, IS NULL, arithmetic, and optional COALESCE/ABS/LOWER/UPPER. No subqueries, comments, semicolons, DDL, vendor functions, or procedural SQL. Avoid raw boolean checks; the compiler enforces the boolean domain.
+- Rules about overlapping ranges, aggregate balances, capacity across rows, authorization, or concurrent writes belong to documented transaction/locking/application policies. Never claim a row CHECK enforces them.
+- Declare indexes for actual query patterns. The compiler automatically adds missing FK indexes.
+
+Seed data (mandatory)
+- Use at least three meaningful rows per table (maximum 30). Every row must satisfy types, required fields, lengths, keys, foreign keys, and checks, and parent rows must already exist.
+- Use realistic domain values, never test1/test2 or placeholders. Cover every table, junction links, optional relationships, nulls, multiple statuses, boundary cases, distinct people and emails, and sensible timestamp ordering.
+- Primary and unique key values must differ in every row. Null differs from an omitted default. Do not manufacture credentials or realistic personal data.
+
+Consistency and dialect behavior
+- Cross-check every prose claim against the model. Do not claim a UNIQUE column lacks validation, and do not confuse application validation with database enforcement.
+- SQLite enforces VARCHAR(n) through compiler-added length checks. SQL Server cannot use multiple cascade paths. MySQL/MariaDB targets 8.0.16+ with enforced CHECK support.
+- Export assumes an existing empty database and emits no privileged CREATE DATABASE or USE statements.

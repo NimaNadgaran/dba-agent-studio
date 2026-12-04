@@ -1,13 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Activity, ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Boxes, Braces, Check, CheckCheck, ChevronDown, ChevronRight, CircleHelp, Clock3, Code2, Copy, Database, Download, FileCheck2, FileCode2, FileText, Folder, GitBranch, LayoutDashboard, ListChecks, Loader2, LockKeyhole, Menu, MessageSquare, Network, Plus, Search, Settings2, ShieldCheck, Sparkles, Terminal, Workflow, X, Zap } from "lucide-react";
+import { Activity, ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Boxes, Braces, Check, CheckCheck, ChevronDown, ChevronRight, CircleHelp, Clock3, Code2, Copy, Database, Download, FileCheck2, FileCode2, FileText, Folder, GitBranch, Image as ImageIcon, LayoutDashboard, ListChecks, Loader2, LockKeyhole, Menu, MessageSquare, Network, Plus, Search, Settings2, ShieldCheck, Sparkles, Terminal, Workflow, X, Zap } from "lucide-react";
 import Markdown, { Diagram } from "./markdown";
 import { demoAnswers, demoBrief } from "@/lib/demo";
 import { mermaidDiagram } from "@/lib/design";
 import { sortedArtifacts } from "@/lib/artifacts";
 import { designDocumentNames, designTextOutputs } from "@/lib/design-documents";
-import { stageNames, type Artifact, type ProviderConfig, type Session, type SessionSummary } from "@/lib/types";
+import { diagramArtifactNames } from "@/lib/diagram-contract";
+import { stageNames, type Artifact, type DiagramKind, type ProviderConfig, type Session, type SessionSummary } from "@/lib/types";
 
 import { ProviderPicker } from "@/components/provider-picker";
 import { normalizeApiKey } from "@/lib/provider-catalog";
@@ -15,7 +16,7 @@ import type { ApiKeys } from "@/lib/types";
 
 type Screen = "overview" | "workspaces" | "workspace" | "prompts" | "activity" | "settings";
 type Toast = { id: number; message: string; error?: boolean };
-type SystemConfig = { config: ProviderConfig; hasApiKey: boolean; configuredProviders: string[]; storage: { mode: string; durable: boolean; outputDirectory: string }; engines: string[] };
+type SystemConfig = { config: ProviderConfig; hasApiKey: boolean; savedKey?: { scope: string; hint: string; savedAt?: string }; configuredProviders: string[]; storage: { mode: string; durable: boolean; outputDirectory: string }; engines: string[] };
 const stageIcons = [MessageSquare, ListChecks, Database, Network, GitBranch, Code2];
 const stageDescriptions = ["Tell us what you’re building", "Get the requirements right", "Find the right foundation", "Make every relationship clear", "Shape it until it’s right", "Bring your database to life"];
 const stageOutputs = ["intake.md", "requirements.md", "dbms-choice.md", "conceptual-model.md", "changelog.md", "schema.sql"];
@@ -57,13 +58,11 @@ export default function Studio() {
   const [search, setSearch] = useState("");
   const [mobileOpen, setMobileOpen] = useState(false);
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const draftSave = useRef<Promise<Session | undefined> | undefined>(undefined);
   const [interviewError, setInterviewError] = useState("");
   const [revision, setRevision] = useState("");
   const [preview, setPreview] = useState<Artifact>();
   const [raw, setRaw] = useState(false);
-  const [collapsedParts, setCollapsedParts] = useState<Record<string, boolean>>({});
-  const isPartCollapsed = (key: string) => Boolean(collapsedParts[key]);
-  const togglePart = (key: string) => setCollapsedParts(current => ({ ...current, [key]: !current[key] }));
   const [workspaceTab, setWorkspaceTab] = useState<"stage" | "files" | "diagram" | "history">("stage");
   const [prompts, setPrompts] = useState<{ name: string; content: string }[]>([]);
   const [selectedPrompt, setSelectedPrompt] = useState(0);
@@ -82,7 +81,7 @@ export default function Studio() {
     const response = await fetch(url, { ...options, headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}), ...options.headers } });
     const body = await response.json();
     if (!response.ok) {
-      if (body.session) setSession(body.session);
+      if (body.session) setSession(current => current && current.id === body.session.id ? { ...body.session, config: current.config } : body.session);
       throw new Error(body.error || `Request failed (${response.status}).`);
     }
     return body;
@@ -91,8 +90,17 @@ export default function Studio() {
   const openWorkspace = useCallback(async (id: string, pushHistory = true) => {
     setBusy("Opening workspace");
     try {
+      await draftSave.current;
       const body = await request(`/api/sessions/${id}`);
-      setSession(body.session); setActiveStage(body.session.stage); setScreen("workspace"); setWorkspaceTab("stage"); setAnswers({}); setRevision(""); setMobileOpen(false);
+      const opened: Session = body.session;
+      let cached: Record<string, string> = {};
+      try { cached = JSON.parse(localStorage.getItem(`dba-answers-${id}-${opened.interview.rounds.length}`) ?? localStorage.getItem(`dba-answers-${id}`) ?? "{}") ?? {}; } catch {}
+      setSession(opened); setActiveStage(opened.stage); setScreen("workspace"); setWorkspaceTab("stage");
+      setAnswers(Object.fromEntries(opened.interview.pending.flatMap(({ id: key }) => {
+        const value = Object.hasOwn(cached, key) ? cached[key] : opened.interview.draftAnswers?.[key];
+        return typeof value === "string" ? [[key, value]] : [];
+      })));
+      setRevision(""); setMobileOpen(false);
       if (pushHistory) window.history.pushState({}, "", `?workspace=${id}`);
     } catch (error) { announce((error as Error).message, true); } finally { setBusy(""); }
   }, [request]);
@@ -132,18 +140,40 @@ export default function Studio() {
     return () => { document.body.style.overflow = overflow; document.removeEventListener("keydown", trap); previous?.focus(); };
   }, [newOpen, preview?.name]);
   useEffect(() => {
-    if (!session || session.interview.ready) return;
-    const saved = localStorage.getItem(`dba-answers-${session.id}`);
-    if (saved) { try { setAnswers(JSON.parse(saved)); } catch { localStorage.removeItem(`dba-answers-${session.id}`); } }
-  }, [session?.id]);
+    if (!session || session.stage !== 2 || busy) return;
+    const stored = session.interview.draftAnswers ?? {};
+    if (!session.interview.pending.some(({ id }) => answers[id] !== stored[id])) return;
+    const timer = window.setTimeout(() => {
+      if (draftSave.current) return;
+      draftSave.current = request(`/api/sessions/${session.id}`, {
+        method: "POST", body: JSON.stringify({ action: "save-interview-draft", version: session.version, answers }),
+      }).then(({ session: saved }: { session: Session }) => {
+        try {
+          const key = `dba-answers-${saved.id}-${saved.interview.rounds.length}`;
+          if (localStorage.getItem(key) === JSON.stringify(answers)) localStorage.removeItem(key);
+          localStorage.removeItem(`dba-answers-${saved.id}`);
+        } catch {}
+        setSession(current => current?.id === saved.id && current.version < saved.version
+          ? { ...current, version: saved.version, updatedAt: saved.updatedAt, interview: saved.interview } : current);
+        return saved;
+      }).catch((error: Error) => {
+        announce(`Draft could not sync: ${error.message}`, true);
+        return undefined;
+      }).finally(() => { draftSave.current = undefined; });
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [answers, busy, request, session]);
 
-  useEffect(() => { if (session) setWorkspaceConfig(session.config); }, [session?.id, session?.config]);
+  useEffect(() => { if (session) setWorkspaceConfig(session.config); }, [session?.id]);
 
   async function applyWorkspaceConfig() {
-    if (!session || session.mode !== "live") return session;
-    if (JSON.stringify(session.config) === JSON.stringify(workspaceConfig) && !Object.keys(session.agentConfigs || {}).length) return session;
-    const body = await request(`/api/sessions/${session.id}`, { method: "POST", body: JSON.stringify({ action: "config", version: session.version, config: workspaceConfig, agentConfigs: {} }) });
+    const saved = await draftSave.current;
+    const current = saved?.id === session?.id ? saved : session;
+    if (!current || current.mode !== "live") return current;
+    if (JSON.stringify(current.config) === JSON.stringify(workspaceConfig) && !Object.keys(current.agentConfigs || {}).length) return current;
+    const body = await request(`/api/sessions/${current.id}`, { method: "POST", body: JSON.stringify({ action: "config", version: current.version, config: workspaceConfig, agentConfigs: {} }) });
     setSession(body.session);
+    setWorkspaceConfig(body.session.config);
     return body.session as Session;
   }
 
@@ -170,20 +200,40 @@ export default function Studio() {
     try {
       const current = await applyWorkspaceConfig();
       const body = await request(`/api/sessions/${session.id}`, { method: "POST", body: JSON.stringify({ action: "autofill", version: current!.version, answers, apiKeys }) });
-      setSession(body.session); setAnswers(body.answers);
-      localStorage.setItem(`dba-answers-${session.id}`, JSON.stringify(body.answers));
+      setSession(body.session); cacheInterviewAnswers(session, body.answers);
       announce("Draft answers filled. Review assumptions and edit before submitting; your existing answers were kept.");
     } catch (error) { setInterviewError((error as Error).message); announce((error as Error).message, true); }
     finally { setBusy(""); }
   }
 
-  async function run(action: string, extra: object = {}) {
+  async function syncInterviewDraft(workspace: Session, values: Record<string, string>) {
+    const saved = await request(`/api/sessions/${workspace.id}`, {
+      method: "POST",
+      body: JSON.stringify({ action: "save-interview-draft", version: workspace.version, answers: values }),
+    });
+    const next = saved.session as Session;
+    setSession(current => current?.id === next.id && current.version < next.version ? next : current);
+    return next;
+  }
+
+  function cacheInterviewAnswers(workspace: Session, next: Record<string, string>) {
+    setAnswers(next);
+    try { localStorage.setItem(`dba-answers-${workspace.id}-${workspace.interview.rounds.length}`, JSON.stringify(next)); } catch {}
+  }
+
+  async function run(action: string, extra: { diagram?: DiagramKind; [key: string]: unknown } = {}) {
     if (!session || busy) return;
     if (action === "interview") setInterviewError("");
     if (action === "design") { setDesignError(""); setDesignRunning(true); setDesignPauseRequested(false); designPause.current = false; }
-    setBusy(action === "sql" ? "Compiling and executing SQL in an isolated engine" : action === "interview" ? "Reviewing answers and planning follow-ups" : action === "revision" ? "Propagating your revision across every artifact" : `Working on ${stageNames[session.stage - 1].toLowerCase()}`);
+    setBusy(action === "sql" ? "Compiling and executing SQL in an isolated engine" : action === "diagram" ? "Drawing the diagram and compiling it locally" : action === "interview" ? "Reviewing answers and planning follow-ups" : action === "revision" ? "Propagating your revision across every artifact" : `Working on ${stageNames[session.stage - 1].toLowerCase()}`);
     try {
-      let current = (await applyWorkspaceConfig())!;
+      let requestSession = session;
+      if (action === "interview" && session.stage === 2 && !session.interview.ready) {
+        requestSession = await syncInterviewDraft(session, answers);
+      }
+      let current = requestSession.mode === "live" && (JSON.stringify(requestSession.config) !== JSON.stringify(workspaceConfig) || Object.keys(requestSession.agentConfigs || {}).length)
+        ? (await request(`/api/sessions/${requestSession.id}`, { method: "POST", body: JSON.stringify({ action: "config", version: requestSession.version, config: workspaceConfig, agentConfigs: {} }) })).session as Session
+        : requestSession;
       let body: { session: Session };
       let parts = 0;
       do {
@@ -200,7 +250,12 @@ export default function Studio() {
           if (parts >= 31) throw new Error("Design paused at the request safety limit. Saved parts are kept; resume to continue.");
         }
       } while (action === "design" && current.mode === "live" && !current.design);
-      setAnswers({}); setRevision(""); localStorage.removeItem("dba-answers-" + session.id);
+      if (action === "interview") {
+        setAnswers({});
+        localStorage.removeItem(`dba-answers-${session.id}-${session.interview.rounds.length}`);
+        localStorage.removeItem(`dba-answers-${session.id}`);
+      }
+      setRevision("");
       if (action === "interview") {
         if (body.session.interview.ready) { setActiveStage(3); announce("Requirements complete. Continue with DBMS selection."); }
         else { announce("Answers saved. Please complete the targeted follow-up questions below."); }
@@ -208,8 +263,14 @@ export default function Studio() {
         await refresh(); return;
       }
       await refresh();
+      if (Object.keys(apiKeys).length) request("/api/config").then(body => setSystem(body)).catch(() => undefined);
+      if (action === "diagram" && extra.diagram) {
+        const documentName = diagramArtifactNames[extra.diagram].markdown;
+        setCollapsedParts(current => ({ ...current, [documentName]: false }));
+        window.setTimeout(() => document.getElementById(`design-output-${documentName}`)?.scrollIntoView({ behavior: "smooth", block: "end" }), 120);
+      }
       if (action === "sql") announce(body.session.completedStages.includes(6) ? body.session.validation?.status === "passed" ? "Schema and seed executed successfully. Your database bundle is ready." : "SQL compiled. Target-engine execution is still required; see validation report." : body.session.stage === 5 ? "Validation repaired the design. Please review and approve the changed version." : "Validation failed. Review the validation report and refine the design.", body.session.validation?.status === "failed");
-      else announce(action === "approve" ? "Design approved. SQL generation is now unlocked." : action === "revision" ? "Revision applied. All affected files are updated; please review again." : "Stage output saved. Review it before moving forward.");
+      else announce(action === "approve" ? "Design approved. SQL generation is now unlocked." : action === "revision" ? "Revision applied. All affected files are updated; please review again." : action === "diagram" ? "Diagram compiled locally: the PNG is saved to the output folder and linked inside the Markdown document." : "Stage output saved. Review it before moving forward.");
     } catch (error) { if (action === "interview") setInterviewError((error as Error).message); if (action === "design") setDesignError((error as Error).message); announce((error as Error).message, true); } finally { setBusy(""); if (action === "design") setDesignRunning(false); }
   }
   async function download() {
@@ -226,15 +287,17 @@ export default function Studio() {
   async function copy(content: string) { try { await navigator.clipboard.writeText(content); announce("Copied to clipboard."); } catch { announce("Clipboard unavailable. Use the download instead.", true); } }
   async function saveSettings(event: FormEvent) {
     event.preventDefault();
+    setBusy("Saving settings");
     try {
+      const saved = await draftSave.current;
       sessionStorage.setItem("dba-access-token", accessToken); localStorage.setItem("dba-provider-config", JSON.stringify(config));
       if (session && ((config.provider === "demo") === (session.mode === "demo"))) {
-        const body = await request(`/api/sessions/${session.id}`, { method: "POST", body: JSON.stringify({ action: "config", config, version: session.version, agentConfigs: session.mode === "live" ? {} : undefined }) });
+        const body = await request(`/api/sessions/${session.id}`, { method: "POST", body: JSON.stringify({ action: "config", config, version: saved?.id === session.id ? saved.version : session.version, agentConfigs: session.mode === "live" ? {} : undefined }) });
         setSession(body.session);
       }
       const body = await request("/api/config"); setSystem(body); await refresh();
       announce("Configuration saved. Temporary API keys stay in memory only.");
-    } catch (error) { announce((error as Error).message, true); }
+    } catch (error) { announce((error as Error).message, true); } finally { setBusy(""); }
   }
   function saveProfile(event: FormEvent) {
     event.preventDefault();
@@ -260,13 +323,18 @@ export default function Studio() {
   const designOutputs = session?.design ? designTextOutputs(session) : session?.designTextParts ?? [];
 
   function artifactList(items: Artifact[]) {
-    return <div className="artifact-list">{items.map(item => <button className="artifact-row" key={item.name} onClick={() => { setRaw(false); setPreview(item); }}><span className={`file-icon ${item.name.endsWith(".sql") ? "sql-icon" : ""}`}>{item.name.endsWith(".sql") ? <FileCode2 size={18} /> : <FileText size={18} />}</span><span><b>{item.name}</b><small>Stage {item.stage} · {item.version ? `v${item.version}` : "Source"} · {(new Blob([item.content]).size / 1024).toFixed(1)} KB</small></span><ArrowUpRight size={16} /></button>)}</div>;
+    return <div className="artifact-list">{items.map(item => {
+      const image = item.mime?.startsWith("image/");
+      const bytes = item.encoding === "base64" ? item.content.length * 0.75 : new Blob([item.content]).size;
+      return <button className="artifact-row" key={item.name} onClick={() => { setRaw(false); setPreview(item); }}><span className={`file-icon ${item.name.endsWith(".sql") ? "sql-icon" : ""}`}>{item.name.endsWith(".sql") ? <FileCode2 size={18} /> : image ? <ImageIcon size={18} /> : <FileText size={18} />}</span><span><b>{item.name}</b><small>Stage {item.stage} · {item.version ? `v${item.version}` : "Source"} · {(bytes / 1024).toFixed(1)} KB</small></span><ArrowUpRight size={16} /></button>;
+    })}</div>;
   }
   function workspaceList() {
     return <div className="project-list">{visibleSessions.length ? visibleSessions.map(item => <button className="project-row" key={item.id} onClick={() => void openWorkspace(item.id)}><span className="project-icon"><Database size={21} /></span><span className="project-main"><b>{item.title}</b><small>{item.dbms || "Choosing a foundation"} <span>·</span> {item.mode === "demo" ? "Offline example" : "Live AI"}</small></span><span className="project-progress"><span>{item.completedStages.length} of 6 stages</span><span className="mini-progress"><i style={{ width: `${item.completedStages.length / 6 * 100}%` }} /></span></span><Chip tone={item.completedStages.includes(6) ? "green" : "neutral"}>{item.completedStages.includes(6) ? "Ready to export" : `Stage ${item.stage}`}</Chip><span className="project-date">{dateLabel(item.updatedAt)}</span><ArrowUpRight size={18} /></button>) : <div className="empty-workspaces"><div className="empty-icon"><Folder size={25} /></div><h3>{search ? "No matching workspaces" : "Your next great idea starts here"}</h3><p>{search ? "Try another name or database engine." : "Create a design workspace, or take the guided example for a spin."}</p>{!search && <Button kind="secondary" onClick={() => void createWorkspace("demo")}>Explore the example <ArrowRight size={15} /></Button>}</div>}</div>;
   }
   function outputPanel(stage: number) {
-    const items = currentArtifacts.filter(item => stage === 4 ? designDocumentNames.includes(item.name) : item.stage === stage);
+    const stageFourNames = new Set([...designDocumentNames, "conceptual-model.mmd", "conceptual-model.png", "logical-schema.mmd", "logical-schema.png"]);
+    const items = currentArtifacts.filter(item => stage === 4 ? stageFourNames.has(item.name) : item.stage === stage);
     return <section className="panel output-panel"><div className="panel-header"><div><span className="eyebrow">LIVING ARTIFACTS</span><h3>What this stage produces</h3></div><span className="count-pill">{items.length}</span></div>{items.length ? artifactList(items) : <div className="output-pending"><FileText size={27} /><p>Your output will appear here</p><small>Saved automatically, ready to inspect or export.</small></div>}<div className="panel-footnote"><ShieldCheck size={14} /> Every output is persisted before you move on.</div></section>;
   }
   function stagePanel() {
@@ -275,10 +343,9 @@ export default function Studio() {
     const locked = activeStage > session.stage && !finished;
     const Icon = stageIcons[activeStage - 1];
     const part = (key: string, title: string, children: ReactNode) => {
-      const collapsed = isPartCollapsed(key);
       return <section className="stage-part" key={key} aria-label={title}>
-        <div className="stage-part-heading"><h3>{title}</h3><button type="button" className="document-expand part-toggle" aria-expanded={!collapsed} onClick={() => togglePart(key)}>{collapsed ? "Show more" : "Show less"}</button></div>
-        <div className={`stage-part-body ${collapsed ? "collapsed" : ""}`} id={`stage-part-${key}`}>{children}</div>
+        <div className="stage-part-heading"><h3>{title}</h3></div>
+        <div className="stage-part-body" id={`stage-part-${key}`}>{children}</div>
       </section>;
     };
     return <div className="stage-grid"><section className="panel stage-panel"><div className="stage-heading"><span className="stage-large-icon"><Icon size={23} /></span><div><span className="eyebrow">STAGE 0{activeStage} / 06</span><h2>{stageNames[activeStage - 1]}</h2></div><div className="stage-heading-actions"><Chip tone={finished ? "green" : locked ? "neutral" : "amber"}>{finished ? <><Check size={12} /> Complete</> : locked ? <><LockKeyhole size={11} /> Locked</> : "In progress"}</Chip>{activeStage === 2 && !locked && !session.interview.ready && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void fillAutomatically()}><Sparkles size={13} />Fill automatically</Button>}</div></div>
@@ -288,7 +355,7 @@ export default function Studio() {
         {part("brief", "The brief", <><p className="stage-intro">Every thoughtful database begins with understanding the system. Here’s the brief we’re working from.</p><div className="brief-box"><span className="eyebrow">YOUR SYSTEM BRIEF</span><p>{session.description}</p></div></>)}
         {part("understanding", "What we understood", <>{session.intake ? <div className="intake-result"><h3>Here’s what we understood</h3><p>{session.intake.summary}</p><div className="entity-tags">{session.intake.actors.map(actor => <span key={actor}>{actor}</span>)}</div><div className="small-divider" /><h4>Candidate entities</h4>{session.intake.entities.map(entity => <div className="check-line" key={entity}><Check size={14} /><span>{entity}</span></div>)}</div> : <p className="helper-text">Run the intake to see the summary, actors and candidate entities extracted from your brief.</p>}{!finished ? <Button disabled={Boolean(busy)} onClick={() => void run("intake")}><Sparkles size={16} /> Understand my system <ArrowRight size={15} /></Button> : <Button onClick={() => setActiveStage(2)}>Continue to the interview <ArrowRight size={15} /></Button>}</>)}
       </>}
-      {activeStage === 2 && <>{session.interview.ready ? <div className="interview-complete"><span className="success-icon"><CheckCheck size={25} /></span><h3>A clearer picture. A stronger foundation.</h3><p>{session.interview.rationale}</p><div className="info-note"><MessageSquare size={16} /><span>{session.interview.rounds.length} rounds completed, including an adaptive follow-up. All seven requirement categories covered.</span></div><Button onClick={() => setActiveStage(3)}>Find the right DBMS <ArrowRight size={15} /></Button></div> : <><p className="stage-intro">{session.interview.rounds.length ? "A few thoughtful follow-ups, based on your answers. We’ll decide when the requirements are complete." : "Let’s get the important details right. Seven perspectives, one complete picture."}</p><div className="interview-round"><span className="status-dot" /> Round {session.interview.rounds.length + 1} <span>·</span> {session.interview.pending.length} questions{session.mode === "demo" && <button onClick={() => setAnswers(Object.fromEntries(session.interview.pending.map(question => [question.id, demoAnswers[question.id] || ""])))}>Fill example answers <Sparkles size={12} /></button>}</div>{session.interview.rounds.length > 0 && <div className="info-note" role="status"><MessageSquare size={16} /><span>More detail is needed before stage 3: {session.interview.rationale}</span></div>}<p className="helper-text">Automatic answers are editable drafts. Review any assumptions before submitting. At least one follow-up round is required.</p>{interviewError && <p className="provider-result provider-error" role="alert">{interviewError} Your answers are kept; correct the issue and retry.</p>}<form onSubmit={event => { event.preventDefault(); void run("interview", { answers }); }}><div className="question-list">{session.interview.pending.map((question, index) => <label className="question" key={question.id}><span className="question-category"><span>{String(index + 1).padStart(2, "0")}</span>{question.category}</span><b>{question.question}</b><textarea disabled={Boolean(busy)} required minLength={2} maxLength={12000} value={answers[question.id] || ""} onChange={event => { const next = { ...answers, [question.id]: event.target.value }; setAnswers(next); localStorage.setItem(`dba-answers-${session.id}`, JSON.stringify(next)); }} placeholder={question.hint} rows={3} /></label>)}</div><Button type="submit" disabled={Boolean(busy)}><Sparkles size={15} /> {session.interview.rounds.length ? "Review follow-up answers" : "Review my answers"}<ArrowRight size={15} /></Button></form></>}</>}
+      {activeStage === 2 && <>{session.interview.ready ? <div className="interview-complete"><span className="success-icon"><CheckCheck size={25} /></span><h3>A clearer picture. A stronger foundation.</h3><p>{session.interview.rationale}</p><div className="info-note"><MessageSquare size={16} /><span>{session.interview.rounds.length} rounds completed, including a final review. All seven requirement categories covered.</span></div><Button onClick={() => setActiveStage(3)}>Find the right DBMS <ArrowRight size={15} /></Button></div> : <><p className="stage-intro">{session.interview.rounds.length ? "A few thoughtful follow-ups, based on your answers. We’ll decide when the requirements are complete." : "Let’s get the important details right. Seven perspectives, one complete picture."}</p><div className="interview-round"><span className="status-dot" /> Round {session.interview.rounds.length + 1} <span>·</span> {session.interview.pending.length} questions{session.mode === "demo" && <button onClick={() => cacheInterviewAnswers(session, Object.fromEntries(session.interview.pending.map(question => [question.id, demoAnswers[question.id] || ""])))}>Fill example answers <Sparkles size={12} /></button>}</div>{session.interview.rounds.length > 0 && <div className="info-note" role="status"><MessageSquare size={16} /><span>More detail is needed before stage 3: {session.interview.rationale}</span></div>}<p className="helper-text">Automatic answers are editable drafts. Review any assumptions before submitting. At least one follow-up round is required.</p>{interviewError && <p className="provider-result provider-error" role="alert">{interviewError} Your answers are kept; correct the issue and retry.</p>}<form onSubmit={event => { event.preventDefault(); void run("interview", { answers }); }}><div className="question-list">{session.interview.pending.map((question, index) => <label className="question" key={question.id}><span className="question-category"><span>{String(index + 1).padStart(2, "0")}</span>{question.category}</span><b>{question.question}</b><textarea disabled={Boolean(busy)} required minLength={2} maxLength={12000} value={answers[question.id] || ""} onChange={event => { const next = { ...answers, [question.id]: event.target.value }; cacheInterviewAnswers(session, next); }} placeholder={question.hint} rows={3} /></label>)}</div><Button type="submit" disabled={Boolean(busy)}><Sparkles size={15} /> {session.interview.rounds.length ? "Review follow-up answers" : "Review my answers"}<ArrowRight size={15} /></Button></form></>}</>}
       {activeStage === 3 && <>
         {part("recommendation", "Recommended foundation", session.choice ? <div className="selected-engine"><span><Database size={28} /></span><div><small>RECOMMENDED FOUNDATION</small><h2>{session.choice.selected}</h2></div><Check size={21} /></div> : <><p className="stage-intro">The best database is the one that fits your workload—not just the most popular option.</p><div className="engine-options">{["PostgreSQL", "MySQL / MariaDB", "SQLite", "SQL Server"].map(name => <div key={name}><Database size={19} /><b>{name}</b><span>Compared against your needs</span></div>)}</div></>)}
         {part("rationale", "Why it fits", session.choice ? <p className="body-copy">{session.choice.rationale}</p> : <p className="helper-text">The rationale appears here after the DBMS review.</p>)}
@@ -296,12 +363,15 @@ export default function Studio() {
         <div className="stage-part-actions">{session.choice ? <Button onClick={() => setActiveStage(4)}>Build the design <ArrowRight size={15} /></Button> : <Button disabled={Boolean(busy)} onClick={() => void run("selection")}><Sparkles size={15} /> Compare & select a DBMS <ArrowRight size={15} /></Button>}</div>
       </>}
       {activeStage === 4 && <>
-        <p className="stage-intro">Four text-only explanations of your design: the conceptual model, the logical schema, the normalization analysis, and the assumptions. Each part has its own Show less / Show more control.</p>
+        <p className="stage-intro">Four explanations of your design: the conceptual model, the logical schema, the normalization analysis, and the assumptions. On the two diagram documents, Draw image runs a separate Mermaid prompt and compiles the result locally into a PNG.</p>
         {designError && <p className="provider-result provider-error" role="alert">{designError} Your saved requirements are unchanged. Completed design parts are kept. Resume generation or adjust the model in Agent configuration.</p>}
-        {session.design ? <div className="design-text-outputs">{designOutputs.map((output, index) => <section className="design-text-output" key={output.name} aria-label={output.title}>
-          <div className="design-text-heading"><h3>{index + 1}. {output.title}</h3><button type="button" className="document-expand part-toggle" aria-expanded={!isPartCollapsed(output.name)} onClick={() => togglePart(output.name)}>{isPartCollapsed(output.name) ? "Show more" : "Show less"}</button></div>
-          <div className={`stage-part-body ${isPartCollapsed(output.name) ? "collapsed" : ""}`}><div className="design-output-markdown"><Markdown content={output.content} /></div></div>
-        </section>)}</div> : <>
+        {session.design ? <div className="design-text-outputs">{designOutputs.map((output, index) => {
+          const imageName = output.name === "conceptual-model.md" ? "conceptual-model.png" : output.name === "logical-schema.md" ? "logical-schema.png" : "";
+          return <section className="design-text-output" key={output.name} id={`design-output-${output.name}`} aria-label={output.title}>
+            <div className="design-text-heading"><h3>{index + 1}. {output.title}</h3><div className="design-text-actions">{imageName && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void run("diagram", { diagram: imageName.startsWith("conceptual") ? "conceptual" : "logical" })}><ImageIcon size={14} /> {session.artifacts[imageName] ? "Redraw image" : "Draw image"}</Button>}</div></div>
+            <div className="stage-part-body"><div className="design-output-markdown"><Markdown content={output.content} artifactBase={`/api/sessions/${session.id}/artifacts/`} /></div></div>
+          </section>;
+        })}</div> : <>
           {session.mode === "live" && <><p className="helper-text">Built in small, saved parts: a compact table plan, then one table per request. Retries resume from the last saved part. The four documents are compiled locally after the tables pass validation.</p>{session.designDraft && <div className="info-note" role="status" aria-label="Design generation progress"><ListChecks size={17} /><span><b>{session.designDraft.tables.length} of {session.designDraft.plan.tables.length} tables saved.</b> You can reload and resume without regenerating saved tables.</span></div>}</>}
           <div className="design-deliverables">{["Conceptual model explanation", "Logical schema, types & indexes", "Functional dependencies & 3NF analysis", "Assumptions & remaining ambiguity"].map((item, index) => <div key={item}><span>0{index + 1}</span><FileCheck2 size={18} /><b>{item}</b><Check size={14} /></div>)}</div>
           <Button disabled={Boolean(busy)} onClick={() => void run("design")}><Sparkles size={15} /> {session.designDraft ? "Resume design" : "Generate a complete design"} <ArrowRight size={15} /></Button>
@@ -375,6 +445,9 @@ export default function Studio() {
     </> }</main></div>
     {(busy || toasts.length > 0) && <section className="toast-stack" aria-label="Notifications">{busy && <div className="busy-indicator" role="status"><Loader2 size={17} className="spin" /><span>{busy}...</span><small>Keep this tab open</small></div>}{toasts.map(notification => <div key={notification.id} className={`toast ${notification.error ? "toast-error" : ""}`} role={notification.error ? "alert" : "status"}>{notification.error ? <CircleHelp size={19} /> : <Check size={19} />}<span>{notification.message}</span><button type="button" onClick={() => setToasts(current => current.filter(item => item.id !== notification.id))} aria-label="Dismiss message"><X size={15} /></button></div>)}</section>}
     {newOpen && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setNewOpen(false); }}><section className="modal new-modal" role="dialog" aria-modal="true" aria-labelledby="new-title"><button className="modal-close icon-button" onClick={() => setNewOpen(false)} aria-label="Close new workspace"><X size={20} /></button><span className="modal-hero-icon"><Sparkles size={26} /></span><span className="eyebrow">EVERY GREAT DATABASE STARTS SOMEWHERE</span><h2 id="new-title">What are you building?</h2><p>Start with a system brief. We’ll find the structure together.</p><div className="mode-switch"><button className={newMode === "live" ? "active" : ""} onClick={() => setNewMode("live")}><Sparkles size={14} /> My own system</button><button className={newMode === "demo" ? "active" : ""} onClick={() => setNewMode("demo")}><BookOpen size={14} /> Explore an example</button></div>{newMode === "live" ? <><label className="field-label" htmlFor="description">Tell us about your system</label><textarea id="description" value={description} onChange={event => setDescription(event.target.value)} rows={6} minLength={30} maxLength={30000} placeholder="We’re building a platform where… Who uses it? What do they do? What information matters?" /><ProviderPicker config={config} onChange={setConfig} apiKeys={apiKeys} onKeyChange={setProviderKey} configuredProviders={system?.configuredProviders} serverConfig={system?.config} hasServerKey={system?.hasApiKey} allowDemo={false} /><div className="new-provider-note"><span><span className="status-dot" />{config.provider === "demo" ? "A live provider isn’t connected yet" : `${config.provider} · ${config.model || "Choose a model in Settings"}`}</span><button onClick={() => { setNewOpen(false); navigate("settings"); }}>Configure <ArrowUpRight size={12} /></button></div></> : <div className="example-brief"><span className="example-logo">L<span>✳</span></span><div><h3>Lumina coworking</h3><p>Members, memberships, bookable spaces, shared amenities, and billing. A complete eight-table example with realistic data.</p><Chip tone="green">No API key. No credits. Just explore.</Chip></div></div>}<div className="modal-bottom"><span><LockKeyhole size={12} /> Private by default</span><Button disabled={Boolean(busy) || (newMode === "live" && description.trim().length < 30)} onClick={() => void createWorkspace(newMode)}>{newMode === "live" ? "Create design workspace" : "Open the guided example"}<ArrowRight size={15} /></Button></div></section></div>}
-    {preview && <div className="modal-backdrop preview-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setPreview(undefined); }}><section className="modal preview-modal" role="dialog" aria-modal="true" aria-label={preview.name}><div className="preview-header"><span className="file-icon"><FileText size={19} /></span><div><h3>{preview.name}</h3><small>Stage {preview.stage} · {preview.version ? `Version ${preview.version}` : "Source artifact"}</small></div><div className="preview-actions"><button className={!raw ? "active" : ""} onClick={() => setRaw(false)}>Preview</button><button className={raw ? "active" : ""} onClick={() => setRaw(true)}>Source</button><button className="icon-button" onClick={() => void copy(preview.content)} aria-label="Copy artifact"><Copy size={16} /></button><button className="icon-button" onClick={() => setPreview(undefined)} aria-label="Close artifact"><X size={20} /></button></div></div><div className="preview-content">{raw || !preview.name.endsWith(".md") ? <pre className="source-preview">{preview.content}</pre> : <Markdown content={preview.content} />}</div></section></div>}
+    {preview && (() => {
+      const image = preview.mime?.startsWith("image/");
+      return <div className="modal-backdrop preview-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setPreview(undefined); }}><section className="modal preview-modal" role="dialog" aria-modal="true" aria-label={preview.name}><div className="preview-header"><span className="file-icon">{image ? <ImageIcon size={19} /> : <FileText size={19} />}</span><div><h3>{preview.name}</h3><small>Stage {preview.stage} · {preview.version ? `Version ${preview.version}` : "Source artifact"}</small></div><div className="preview-actions">{!image && <><button className={!raw ? "active" : ""} onClick={() => setRaw(false)}>Preview</button><button className={raw ? "active" : ""} onClick={() => setRaw(true)}>Source</button></>}{!image && <button className="icon-button" onClick={() => void copy(preview.content)} aria-label="Copy artifact"><Copy size={16} /></button>}<button className="icon-button" onClick={() => setPreview(undefined)} aria-label="Close artifact"><X size={20} /></button></div></div><div className="preview-content">{image ? <img className="preview-image" src={`data:${preview.mime};base64,${preview.content}`} alt={`${preview.name} preview`} /> : raw || !preview.name.endsWith(".md") ? <pre className="source-preview">{preview.content}</pre> : <Markdown content={preview.content} artifactBase={`/api/sessions/${session?.id}/artifacts/`} />}</div></section></div>;
+    })()}
   </div>;
 }

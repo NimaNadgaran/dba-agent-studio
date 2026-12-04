@@ -10,7 +10,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     authorize(request);
     const session = await readSession((await params).id);
     const zip = new JSZip();
-    for (const item of Object.values(session.artifacts)) zip.file(item.name, item.content);
+    for (const item of Object.values(session.artifacts)) zip.file(item.name, item.encoding === "base64" ? Buffer.from(item.content, "base64") : item.content);
     zip.file("llm-calls.json", JSON.stringify(session.logs, null, 2));
     zip.file("session.json", JSON.stringify(session, null, 2));
     zip.file("EXPORT-README.md", `# ${session.title}\n\nDesign version ${session.designVersion}.\n\nMode: ${session.mode === "demo" ? "Offline illustrative fixture — no LLM used" : "Live AI"}.\n\nApproval: ${session.approvedAt || "Not approved"}.\n\nValidation: ${session.validation?.status || "Not run"} (${session.validation?.engine || "no engine"}).\n\nRun schema.sql and then seed.sql in a new empty ${session.choice?.selected || "target"} database. No CREATE DATABASE privileges are required. Review requirements and businessRules in design.json before production; cross-row and authorization rules need application transactions.\n\nThis ZIP includes potentially sensitive briefs, interview answers, and LLM traces. Share it deliberately. No API key is included.\n`);

@@ -1,4 +1,5 @@
-import { AppError, type Column, type DBMS, type Design, type Scalar, type Table } from "./types";
+import { diagramColumns } from "./diagram-contract";
+import { AppError, type Column, type DBMS, type Design, type DiagramKind, type Scalar, type Table } from "./types";
 
 export function quoteIdentifier(name: string, dbms: DBMS): string {
   if (!/^[a-z][a-z0-9_]{0,47}$/.test(name)) throw new AppError(`Invalid SQL identifier: ${name}`);
@@ -85,10 +86,11 @@ export function validateDesign(design: Design): void {
     for (const index of table.indexes) checkColumns(index.columns);
     unique(table.checks.map(check => check.name), `check names in ${table.name}`);
     for (const check of table.checks) {
-      if (/;|--|\/\*|\*\/|\b(select|insert|update|delete|drop|alter|create|exec|execute|pragma|attach|detach|load_extension|pg_|sleep|benchmark)\b/i.test(check.expression)) throw new AppError(`Unsafe check expression in ${table.name}. Only scalar CHECK predicates are allowed.`);
+      const unquoted = check.expression.replace(/'(?:''|[^'])*'/g, "''");
+      if (/;|--|\/\*|\*\/|\b(select|insert|update|delete|drop|alter|create|exec|execute|pragma|attach|detach|load_extension|pg_|sleep|benchmark)\b/i.test(unquoted)) throw new AppError(`Unsafe check expression in ${table.name}. Only scalar CHECK predicates are allowed.`);
       if (!/^[a-zA-Z0-9_\s'"().,<>!=+*/%\-]+$/.test(check.expression)) throw new AppError(`Unsupported CHECK syntax in ${table.name}.`);
       const predicate = check.expression.replace(/'(?:''|[^'])*'/g, "''");
-      for (const match of predicate.matchAll(/\b([a-z_][a-z0-9_]*)\s*\(/gi)) if (!["in", "not", "and", "or", "coalesce", "abs", "lower", "upper"].includes(match[1].toLowerCase())) throw new AppError(`Unsupported CHECK function ${match[1]} in ${table.name}.`);
+      for (const match of predicate.matchAll(/\b([a-z_][a-z0-9_]*)\s*\(/gi)) if (!["in", "not", "and", "or", "coalesce", "abs", "lower", "upper", "length", "char_length"].includes(match[1].toLowerCase())) throw new AppError(`Unsupported CHECK function ${match[1]} in ${table.name}.`);
     }
     for (const column of table.columns) {
       if (column.type === "decimal" && (column.scale ?? 2) > (column.precision ?? 12)) throw new AppError(`Decimal scale exceeds precision: ${table.name}.${column.name}`);
@@ -108,7 +110,7 @@ export function validateDesign(design: Design): void {
       });
     }
     const rowKeys = new Map<string, Set<string>>();
-    const candidateKeys = [table.primaryKey, ...table.unique, ...table.indexes.filter(index => index.unique).map(index => index.columns)];
+    const candidateKeys = [...new Map([table.primaryKey, ...table.unique, ...table.indexes.filter(index => index.unique).map(index => index.columns)].map(key => [JSON.stringify(key), key])).values()];
     for (const row of table.rows) {
       for (const key of Object.keys(row)) if (!columns.has(key)) throw new AppError(`Seed data has unknown column ${table.name}.${key}.`);
       for (const column of table.columns) {
@@ -177,11 +179,11 @@ export function generateSQL(design: Design, dbms: DBMS): { schema: string; seed:
   return { schema: schema.join("\n"), seed: seed.join("\n") };
 }
 
-export function mermaidDiagram(design: Design, dbms?: DBMS): string {
+export function mermaidDiagram(design: Design, dbms?: DBMS, kind: DiagramKind = "logical"): string {
   const lines = ["erDiagram"];
   for (const table of design.tables) {
     lines.push(`  ${table.name} {`);
-    for (const column of table.columns) {
+    for (const column of diagramColumns(table, kind)) {
       const keys = [table.primaryKey.includes(column.name) ? "PK" : "", table.foreignKeys.some(key => key.columns.includes(column.name)) ? "FK" : ""].filter(Boolean);
       lines.push(`    ${dbms ? sqlType(column, dbms).replace(/[^a-zA-Z0-9_]/g, "_") : column.type} ${column.name}${keys.length ? ` ${keys.join(",")}` : ""}`);
     }

@@ -1,8 +1,13 @@
 import { designDocumentNames, designTextOutputs } from "./design-documents";
+import { formatDuration, formatStamp } from "./provenance";
 import type { Artifact, Session, Stage, Validation } from "./types";
 
 export function artifact(session: Session, name: string, content: string, stage: Stage) {
   session.artifacts[name] = { name, content, stage, updatedAt: new Date().toISOString(), version: session.designVersion };
+}
+
+export function binaryArtifact(session: Session, name: string, data: Buffer, mime: string, stage: Stage) {
+  session.artifacts[name] = { name, content: data.toString("base64"), mime, encoding: "base64", stage, updatedAt: new Date().toISOString(), version: session.designVersion };
 }
 
 const bullet = (items: string[]) => items.length ? items.map(item => `- ${item}`).join("\n") : "- None identified.";
@@ -42,6 +47,48 @@ export function writeChangelog(session: Session) {
 
 export function writeValidation(session: Session, result: Validation) {
   artifact(session, "validation.md", `# SQL validation\n\n**Engine:** ${result.engine}\n\n**Status:** ${result.status}\n\n**Attempts:** ${result.attempts}\n\n**Duration:** ${result.durationMs} ms\n\n${table(["Check", "Result", "Detail"], result.checks.map(check => [check.name, check.passed ? "PASS" : "FAIL", check.detail]))}\n\n${result.error ? `## Error\n\n${result.error}\n\n` : ""}## Scope\n\n${result.status === "structural" ? "The target DBMS was not available. This is structural validation only, NOT successful target-engine execution. Run both files in the specified target engine before production." : "Schema and seed executed in an isolated, disposable embedded engine. No external or production database was modified. This verifies execution and populated tables, not every domain requirement, concurrency behavior, performance, or production permissions."}\n\n## Attempt history\n\n${session.validationHistory.map((item, index) => `- Attempt ${index + 1}: ${item.status} on ${item.engine}${item.error ? ` — ${item.error}` : ""}`).join("\n")}\n`, 6);
+}
+
+export function writeGenerationLog(session: Session) {
+  const logs = session.logs;
+  const stages = [...new Set(logs.map(log => log.stage))];
+  const sum = (items: typeof logs, pick: (log: typeof logs[number]) => number | undefined) => {
+    const values = items.map(pick).filter((value): value is number => typeof value === "number");
+    return values.length ? values.reduce((total, value) => total + value, 0) : undefined;
+  };
+  const tokens = (value: number | undefined) => value === undefined ? "—" : value.toLocaleString("en-US");
+  const stageRows = stages.map(stage => {
+    const items = logs.filter(log => log.stage === stage);
+    return [stage, items.length, formatDuration(items.reduce((total, log) => total + (log.durationMs || 0), 0)), tokens(sum(items, log => log.usage?.inputTokens)), tokens(sum(items, log => log.usage?.outputTokens)), tokens(sum(items, log => log.usage?.reasoningTokens))];
+  });
+  const requestRows = logs.map((log, index) => [
+    index + 1, log.stage, log.subtask || "—", log.resolvedModel || log.model, log.attempt, log.status,
+    formatDuration(log.durationMs), tokens(log.usage?.inputTokens), tokens(log.usage?.outputTokens), tokens(log.usage?.reasoningTokens),
+    log.finishReason || "—", log.maxOutputTokens ? String(log.maxOutputTokens) : "—", log.error ? log.error.slice(0, 240) : "",
+  ]);
+  const artifactRows = Object.entries(session.artifactProvenance ?? {}).map(([name, item]) => [
+    name, item.stage, item.model, item.requests, formatDuration(item.durationMs), tokens(item.inputTokens), tokens(item.outputTokens), tokens(item.reasoningTokens),
+  ]);
+  artifact(session, "generation-log.md", `# Generation log
+
+Every model request recorded for this workspace, with the model that answered, wall-clock time, and token usage reported by the provider. A dash means the provider did not return that value. The same details are appended to the end of each generated Markdown file and stored in \`llm-calls.json\`.
+
+## Totals by stage
+
+${table(["Stage", "Requests", "Time", "Input tokens", "Output tokens", "Reasoning tokens"], stageRows)}
+
+## Requests
+
+${requestRows.length ? table(["#", "Stage", "Task", "Model", "Attempt", "Status", "Time", "Input tokens", "Output tokens", "Reasoning tokens", "Finish", "Token cap", "Notes"], requestRows) : "No model requests recorded yet."}
+
+## Artifacts
+
+${artifactRows.length ? table(["File", "Stage", "Model", "Requests", "Time", "Input tokens", "Output tokens", "Reasoning tokens"], artifactRows) : "No generated artifacts yet."}
+
+## Last update
+
+${formatStamp(new Date().toISOString())}
+`, session.stage);
 }
 
 export const designFileNames = [...designDocumentNames, "design.json", "changelog.md"];

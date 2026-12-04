@@ -29,6 +29,7 @@ Presets are based on the teacher's [awesome-free-llm-apis list](https://github.c
 
 | Preset | API base URL | Key setup |
 | --- | --- | --- |
+| GapGPT (default) | `https://api.gapgpt.ir/v1` | Personal key from [gapgpt.ir](https://gapgpt.ir). The most recent key is saved on the server and reused for every stage. |
 | Kilo Gateway | `https://ai-gateway.kilo.ai/api/v1` | Anonymous free access; leave key blank. Default `kilo-auto/free`. |
 | Groq | `https://api.groq.com/openai/v1` | Get your own key at [Groq Console](https://console.groq.com/keys); optional server variable `GROQ_API_KEY`. |
 | Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | Get your own key at [AI Studio](https://aistudio.google.com/apikey); optional `GEMINI_API_KEY`. Load available models and check free-tier eligibility. |
@@ -36,37 +37,43 @@ Presets are based on the teacher's [awesome-free-llm-apis list](https://github.c
 | Ollama | `http://localhost:11434/v1` | Local installation/model required; normally no key. |
 | Custom compatible API | Your explicit base URL | Your personal key, or endpoint-scoped `LLM_API_KEY` below. |
 
-### Start without a personal API key
+### Start with a personal API key
 
-1. Open **Settings & providers**, or **New design**. A fresh installation defaults to the live Kilo free router; the offline example remains an explicit separate option.
-2. Choose **Kilo Gateway (free, no key)**. Leave the API key empty.
-3. Keep `kilo-auto/free`, or click **Load models** and select an available free model.
+1. Open **Settings & providers**, or **New design**. A fresh installation defaults to the live GapGPT endpoint at `https://api.gapgpt.ir/v1`; the offline example remains an explicit separate option.
+2. Paste your GapGPT key and click **Load models** to choose a model, or enter an exact model ID.
+3. The last key you enter is saved on the server (owner-only `data/provider-key.json`) and reused for every stage and workspace. It is never written to browser storage or workspace JSON.
 4. Click **Test connection**. This sends a synthetic JSON probe, not your system brief. A successful probe proves connectivity and JSON response handling, not full design quality or future availability.
 5. Save configuration, create a **My own system** workspace, and run each stage explicitly.
 
-Anonymous/public services may log prompts. Use synthetic/public information; do not send confidential business data, real personal information, passwords or other secrets. No fallback silently switches providers or sends a brief to a different endpoint. A free router may itself choose among models; traces record the returned model ID when available.
+Anonymous/public services may log prompts. Use synthetic/public information; do not send confidential business data, real personal information, passwords or other secrets. No fallback silently switches providers or sends a brief to a different endpoint. Traces record the returned model ID when available.
 
 ### Configure the workspace agent
 
-Inside a live design workspace, the right sidebar shows **What this stage produces**, then **Agent configuration**. Select one provider and model for all stages, enter your temporary key, and use **Load models** and **Test connection**. Click **Save agent configuration**, or run a stage to save the selection automatically. Existing stage-specific overrides are cleared when saving or running from this UI, so they cannot silently select a different provider. Global Settings configure the default for new workspaces. Temporary keys are endpoint-scoped, never saved, and clear on refresh. Surrounding whitespace, copied quotes, and a pasted Bearer prefix are removed from keys.
+Inside a live design workspace, the right sidebar shows **What this stage produces**, then **Agent configuration**. One provider and model apply to every stage, including intake, interview, selection, design, revisions, diagrams and SQL repair. Click **Save agent configuration**, or run a stage to save the selection automatically. Stage-specific overrides are ignored and cleared on save, so an error cannot silently switch the model. Global Settings configure the default for new workspaces. A failed stage never rewrites the saved provider or model.
 
-Keys entered in the UI remain in memory, separately scoped to the exact API base URL. Changing providers cannot accidentally forward another provider's key. The application never stores keys in local/session storage, workspace JSON, artifacts or exports. For persistent server setup, copy `.env.example` to **gitignored** `.env.local` and enter your own keys:
+Keys are scoped to the exact API base URL, so changing providers cannot forward another provider's key. Only the most recent key is kept, in gitignored `data/provider-key.json` with owner-only permissions. It is never stored in local/session storage, workspace JSON, artifacts or exports. For a key supplied by the environment, copy `.env.example` to **gitignored** `.env.local` and enter your own keys:
 
 ```dotenv
 LLM_PROVIDER=compatible
-LLM_BASE_URL=https://ai-gateway.kilo.ai/api/v1
-LLM_MODEL=kilo-auto/free
+LLM_BASE_URL=https://api.gapgpt.ir/v1
+LLM_MODEL=
 LLM_API_KEY=
+GAPGPT_API_KEY=
 GROQ_API_KEY=
 GEMINI_API_KEY=
 OPENROUTER_API_KEY=
 LLM_MAX_ATTEMPTS=3
+LLM_SELECTION_MAX_TOKENS=4096
 LLM_TIMEOUT_MS=90000
 ```
 
 Named server keys are only used for their catalog endpoint. `LLM_API_KEY` is only used when the chosen provider/base URL matches `LLM_PROVIDER`/`LLM_BASE_URL`. Restart after environment changes. The Settings screen reports configured-key presence, never the secret value. Ollama must run on the same machine as the app's server. Remote APIs require HTTPS; loopback HTTP is supported for local models and tests. Compatible APIs/models must support JSON-object chat completions.
 
 A temporary key takes precedence over server keys; use **Use server key instead** to clear it. Quota, authentication and other non-transient HTTP errors stop immediately rather than retrying three times. Error details identify the actual endpoint, model and credential source without revealing the key. An `insufficient_user_quota` response is the provider reporting unavailable credit/quota for the submitted account/key; increasing a request/token limit or creating another key may not change account credit. Check the provider dashboard and key restrictions. To switch providers, change the workspace endpoint and supply its matching key, not just a different model.
+
+Stage 3 starts with a 2048-token selection budget and retries once at 4096 tokens if the provider reports a length truncation. `LLM_SELECTION_MAX_TOKENS` sets the retry ceiling (default 4096, range 1024–8192). If a model still truncates at that ceiling, choose a model with a larger output limit or raise the ceiling.
+
+Stage 4 builds one table per request. Each table starts with an 8192-token budget, retries up to three times, and doubles the budget on every retry up to `LLM_DESIGN_MAX_TOKENS` (default 32768). Reasoning models count hidden reasoning tokens against the same budget, so a table with many seed rows needs headroom. A validation failure such as a missing required column also retries with the larger budget.
 
 Connection-test attempts are logged separately under gitignored `data/provider-checks/<uuid>.json` (or Redis diagnostics with 30-day retention); they do not clutter the workspace list. Normal stage attempts remain visible in Activity and the workspace export. Provider references: [Kilo Gateway](https://kilo.ai/docs/gateway/models-and-providers), [Groq compatibility](https://console.groq.com/docs/openai), [Gemini compatibility](https://ai.google.dev/gemini-api/docs/openai), [OpenRouter free models](https://openrouter.ai/collections/free-models/).
 
@@ -85,7 +92,7 @@ The offline Lumina example remains a **labelled deterministic fixture**, not rea
 
 All artifacts remain inspectable in the stage output panel and Artifacts tab. Continue buttons keep the client in control instead of skipping past results. Prompt library shows the actual server prompt files. Activity shows full inputs/outputs, timings, provider/model, success/failure, and attempt counts. Interview drafts survive page reloads. Sessions resume from their saved URL or dashboard.
 
-Stage 4 shows each of its four outputs as readable text, describing the conceptual relationships, logical schema, normalization and assumptions without embedded diagrams, images or Markdown tables. Previews and exported documents use the same text. Existing saved workspaces are presented in this format from their canonical model without new AI calls. The separate Relationship map tab remains available outside these four text outputs.
+Stage 4 shows each of its four outputs as readable Markdown, describing the conceptual relationships, logical schema, normalization and assumptions. The conceptual and logical documents can optionally include a compiled PNG; use **Draw image** on either document. Previews and exported documents use the same content. Existing saved workspaces are rebuilt from their canonical model without new AI calls. The separate Relationship map tab remains available outside these four documents.
 
 ### Try a complete example
 
@@ -179,8 +186,21 @@ Submitting the first round produces an adaptive follow-up with an explanation. O
 
 ### Design output capacity and notifications
 
-Live stage 4 uses separate, resumable requests: first a compact table/dependency plan, then one complete table (schema, constraints, normalization and three sample rows) per request. Each successful part is persisted with the workspace before the next request starts. The UI shows saved table progress and can pause after the current part; **Resume design** continues after a pause, error or reload without regenerating finished tables. Temporary keys still need re-entry after refresh. Partial drafts do not unlock approval/SQL or count as a completed design. Final cross-table validation and all documents are compiled locally from the assembled canonical model. The API action `design` advances one part per call for live workspaces; callers repeat it using each returned session version until `session.design` exists. The offline example remains a single deterministic step.
+Live stage 4 uses separate, resumable requests: first a compact table/dependency plan, then one complete table (schema, constraints, normalization and three sample rows) per request. Each successful part is persisted with the workspace before the next request starts. The UI shows saved table progress and can pause after the current part; **Resume design** continues after a pause, error or reload without regenerating finished tables. The saved server key is reused after refresh. Partial drafts do not unlock approval/SQL or count as a completed design. Final cross-table validation and all documents are compiled locally from the assembled canonical model. The API action `design` advances one part per call for live workspaces; callers repeat it using each returned session version until `session.design` exists. The offline example remains a single deterministic step.
 
-Stage 4 (live) sends one prompt (`prompts/design-full.md`) with the brief, candidate entities, the consolidated interview summary and the selected DBMS. The full answers are only sent when no summary exists. The model replies with four plain-text sections, each starting with a fixed `#` heading. The app saves them as `conceptual-model.md`, `logical-schema.md`, `normalization.md` and `assumptions.md`, plus the combined `stage-4-output.md`. The reply is streamed, so a slow model can keep writing. The request only fails if the provider sends nothing for `LLM_TIMEOUT_MS` (default 90 seconds) or the whole reply takes longer than 280 seconds. The output cap is `LLM_DESIGN_MAX_TOKENS` (default 8192, range 4096–16384). Revision/repair calls retain their full-model contract, 8192-token initial budget, configurable ceiling (default 32768), 180-second default attempt timeout and 270-second overall budget. Activity traces show usage when the provider reports it.
+Each per-table request starts with an 8192-token output budget, gets up to three attempts, and doubles the budget on every retry up to `LLM_DESIGN_MAX_TOKENS` (default 32768). Reasoning models spend part of that budget on hidden reasoning tokens, so tables with many seed rows need more headroom. A validation failure, such as a seed row missing a required column, also retries with the larger budget. If every attempt fails, the completed tables stay saved and the error names the table and the token ceiling. Activity traces show the requested cap, finish reason and provider usage for every attempt.
+
+Every generated Markdown file ends with a **Generation details** section that names the model and provider, the generation time, wall-clock duration, and input, output and reasoning tokens, followed by the request log with each attempt, status, finish reason and error. `generation-log.md` collects the same information for the whole workspace, and `llm-calls.json` keeps the raw traces. The diagram image link stays after that section so the picture remains the last element of the document.
+
+### Diagram images
+
+Stage 4 supports two optional images: an ER-style conceptual diagram and a logical schema diagram. Each relevant design document has a **Draw image** button (it becomes **Redraw image** after success). This is deliberately separate from design generation:
+
+1. A dedicated diagram request uses `prompts/diagram.md` and the `diagram` agent stage, with the compact canonical model as input. It returns only Mermaid `erDiagram` source and never changes the design. The conceptual request keeps primary and foreign keys so entities stay identifiable; the logical request keeps every column and its abstract type.
+2. The source is validated and saved as `conceptual-model.mmd` or `logical-schema.mmd`.
+3. The server compiles that source with Mermaid inside a local headless browser (Playwright Chromium, or installed Chrome/Edge as fallback) and saves the PNG as `conceptual-model.png` or `logical-schema.png`.
+4. The PNG is stored in the workspace artifacts and `outputs/<workspace-id>/`, included in ZIP exports, and linked at the end of the matching Markdown document. The UI resolves that relative link through the authenticated artifact endpoint and expands the document after drawing so the image is visible immediately.
+
+Images are optional: the workflow never blocks on them. A revision invalidates and removes existing diagrams so stale pictures cannot survive a schema change. If no browser is available, install Chrome/Edge or run `npx playwright install chromium`; the rest of the app still works.
 
 Notifications stay visible until their cross button is clicked. Only the newest three are retained; a fourth removes the oldest. Stage-4 failures also appear inline beside the generation button, with saved requirements preserved for retry.

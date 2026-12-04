@@ -1,7 +1,15 @@
 import { automaticIndexes, columnDomainChecks, relationshipIsUnique, sqlType } from "./design";
+import { diagramArtifactNames } from "./diagram-contract";
+import { withProvenance } from "./provenance";
 import type { Session, Table } from "./types";
 
 export const designDocumentNames = ["conceptual-model.md", "logical-schema.md", "normalization.md", "assumptions.md"];
+
+function withDiagram(session: Session, markdown: string, kind: "conceptual" | "logical") {
+  const names = diagramArtifactNames[kind];
+  if (session.artifacts[names.image]?.mime !== "image/png") return markdown;
+  return markdown + "\n\n![" + names.label + "](" + names.image + ")";
+}
 
 function paragraphs(items: string[], fallback = "None identified.") {
   return items.length ? items.join("\n\n") : fallback;
@@ -63,9 +71,9 @@ export function designTextOutputs(session: Session): { name: string; title: stri
     session.mode === "demo" ? "This is the labelled offline coworking example, not an AI interpretation of an arbitrary brief." : "This model-generated design requires human domain review before production use.",
   ].join("\n\n");
   return [
-    { name: designDocumentNames[0], title: "Conceptual model", content: conceptual },
-    { name: designDocumentNames[1], title: "Logical schema", content: logical },
-    { name: designDocumentNames[2], title: "Normalization analysis", content: normalization },
-    { name: designDocumentNames[3], title: "Assumptions and remaining ambiguity", content: assumptions },
+    { name: designDocumentNames[0], title: "Conceptual model", content: withDiagram(session, withProvenance(session, designDocumentNames[0], conceptual), "conceptual") },
+    { name: designDocumentNames[1], title: "Logical schema", content: withDiagram(session, withProvenance(session, designDocumentNames[1], logical), "logical") },
+    { name: designDocumentNames[2], title: "Normalization analysis", content: withProvenance(session, designDocumentNames[2], normalization) },
+    { name: designDocumentNames[3], title: "Assumptions and remaining ambiguity", content: withProvenance(session, designDocumentNames[3], assumptions) },
   ];
 }

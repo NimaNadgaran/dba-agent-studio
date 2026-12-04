@@ -45,6 +45,21 @@ test("text explanations distinguish optional one-to-one links from required many
   assert.match(text, /Each members record can have zero or many related bookings records/);
 });
 
+test("a drawn diagram is linked in its matching Markdown document", () => {
+  const session = sessionWithDesign();
+  assert.doesNotMatch(designTextOutputs(session)[0].content, /conceptual-model\.png/);
+  session.artifacts["conceptual-model.png"] = {
+    name: "conceptual-model.png", content: "", mime: "image/png", encoding: "base64",
+    stage: 4, updatedAt: new Date().toISOString(), version: 1,
+  };
+  const outputs = designTextOutputs(session);
+  assert.match(outputs[0].content, /!\[Conceptual ER diagram\]\(conceptual-model\.png\)$/);
+  assert.doesNotMatch(outputs[1].content, /logical-schema\.png/);
+  writeDesign(session);
+  assert.match(session.artifacts["conceptual-model.md"].content, /!\[Conceptual ER diagram\]\(conceptual-model\.png\)$/);
+  assert.doesNotMatch(session.artifacts["logical-schema.md"].content, /logical-schema\.png/);
+});
+
 test("text outputs wait for a canonical design and database choice", () => {
   const session = newSession("", { provider: "demo", model: "", baseUrl: "" });
   assert.deepEqual(designTextOutputs(session), []);

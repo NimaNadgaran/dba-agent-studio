@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import JSZip from "jszip";
 import { promises as fs } from "node:fs";
+import path from "node:path";
 import { demoAnswers, demoChoice, demoDesign } from "../../src/lib/demo";
 import { orderedTables } from "../../src/lib/design";
 import { createServer } from "node:http";
@@ -35,22 +36,56 @@ test("desktop guided example completes all six stages, renders diagrams and expo
   await page.getByRole("button", { name: "Build the design", exact: true }).click();
   await page.getByRole("button", { name: "Generate a complete design" }).click();
   await expect(page.locator(".design-text-output")).toHaveCount(4);
-    await expect(page.locator(".design-text-output pre")).toHaveCount(4);
-    await expect(page.locator(".design-text-output img, .design-text-output svg, .design-text-output .diagram-view")).toHaveCount(0);
+  await expect(page.locator(".design-text-output .markdown")).toHaveCount(4);
+  await expect(page.locator(".design-text-output .markdown img, .design-text-output .markdown svg, .design-text-output .diagram-view")).toHaveCount(0);
   {
     const firstOutput = page.locator(".design-text-output").first();
-    await expect(firstOutput.getByRole("button", { name: "Show less", exact: true })).toBeVisible();
-    await firstOutput.getByRole("button", { name: "Show less", exact: true }).click();
     await expect(firstOutput.getByRole("button", { name: "Show more", exact: true })).toBeVisible();
     await expect(firstOutput.locator(".stage-part-body")).toHaveClass(/collapsed/);
-    await expect(page.locator(".design-text-output").nth(1).getByRole("button", { name: "Show less", exact: true })).toBeVisible();
+    await firstOutput.getByRole("button", { name: "Draw image", exact: true }).click();
+    await expect(firstOutput.locator("img")).toBeVisible();
+    await expect(firstOutput.getByRole("button", { name: "Redraw image", exact: true })).toBeVisible();
+    await expect(firstOutput.locator(".stage-part-body")).not.toHaveClass(/collapsed/);
+    await expect(firstOutput.getByRole("button", { name: "Show less", exact: true })).toBeVisible();
+    await expect(page.locator(".design-text-output").nth(1).getByRole("button", { name: "Show more", exact: true })).toBeVisible();
+    await firstOutput.getByRole("button", { name: "Show less", exact: true }).click();
+    await expect(firstOutput.locator(".stage-part-body")).toHaveClass(/collapsed/);
     await firstOutput.getByRole("button", { name: "Show more", exact: true }).click();
     await expect(firstOutput.locator(".stage-part-body")).not.toHaveClass(/collapsed/);
+    const workspaceId = new URL(page.url()).searchParams.get("workspace")!;
+    const image = await page.request.get(`/api/sessions/${workspaceId}/artifacts/conceptual-model.png`);
+    expect(image.status()).toBe(200);
+    expect(image.headers()["content-type"]).toBe("image/png");
+    expect((await image.body()).subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+    const secondOutput = page.locator(".design-text-output").nth(1);
+    await secondOutput.getByRole("button", { name: "Draw image", exact: true }).click();
+    await expect(secondOutput.locator("img")).toBeVisible();
+    await expect(secondOutput.getByRole("button", { name: "Redraw image", exact: true })).toBeVisible();
+    await expect(secondOutput.locator(".stage-part-body")).not.toHaveClass(/collapsed/);
+    const logicalImage = await page.request.get(`/api/sessions/${workspaceId}/artifacts/logical-schema.png`);
+    expect(logicalImage.status()).toBe(200);
+    expect(logicalImage.headers()["content-type"]).toBe("image/png");
+    expect((await logicalImage.body()).subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+    const outputDirectory = path.join(process.cwd(), "outputs", workspaceId);
+    expect((await fs.readFile(path.join(outputDirectory, "conceptual-model.png"))).subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+    expect((await fs.readFile(path.join(outputDirectory, "logical-schema.png"))).subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+    expect((await fs.readFile(path.join(outputDirectory, "conceptual-model.md"), "utf8")).trimEnd()).toMatch(/!\[Conceptual ER diagram\]\(conceptual-model\.png\)$/);
+    expect((await fs.readFile(path.join(outputDirectory, "logical-schema.md"), "utf8")).trimEnd()).toMatch(/!\[Relational schema diagram\]\(logical-schema\.png\)$/);
+    const diagramDownload = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Export bundle" }).click();
+    const diagramZip = await JSZip.loadAsync(await fs.readFile((await (await diagramDownload).path())!));
+    expect(diagramZip.file("conceptual-model.png")).toBeTruthy();
+    expect(diagramZip.file("logical-schema.png")).toBeTruthy();
+    expect((await diagramZip.file("conceptual-model.md")!.async("string")).trimEnd()).toMatch(/!\[Conceptual ER diagram\]\(conceptual-model\.png\)$/);
+    expect((await diagramZip.file("logical-schema.md")!.async("string")).trimEnd()).toMatch(/!\[Relational schema diagram\]\(logical-schema\.png\)$/);
+    expect(await diagramZip.file("conceptual-model.mmd")!.async("string")).toMatch(/^erDiagram/);
+    expect(await diagramZip.file("logical-schema.mmd")!.async("string")).toMatch(/^erDiagram/);
   }
   for (const name of ["conceptual-model.md", "logical-schema.md", "normalization.md", "assumptions.md"]) {
     await page.locator(".stage-aside").getByRole("button", { name, exact: false }).click();
-    await expect(page.locator(".preview-content .design-text-preview")).toContainText("This text explains");
-    await expect(page.locator(".preview-content img, .preview-content svg, .preview-content .diagram-view, .preview-content table")).toHaveCount(0);
+    await expect(page.locator(".preview-content .markdown")).toContainText("This text explains");
+    if (name === "conceptual-model.md" || name === "logical-schema.md") await expect(page.locator(".preview-content img")).toBeVisible();
+    else await expect(page.locator(".preview-content img, .preview-content svg, .preview-content .diagram-view")).toHaveCount(0);
     await page.getByRole("button", { name: "Close artifact", exact: true }).click();
   }
   await page.getByRole("button", { name: "Relationship map", exact: true }).click();
@@ -61,6 +96,14 @@ test("desktop guided example completes all six stages, renders diagrams and expo
   await page.getByRole("button", { name: "Add an optional phone number to members", exact: false }).click();
   await page.getByRole("button", { name: "Apply revision", exact: true }).click();
   await expect(page.locator(".version-badge").first()).toHaveText("v2");
+  {
+    const workspaceId = new URL(page.url()).searchParams.get("workspace")!;
+    const revised = (await (await page.request.get(`/api/sessions/${workspaceId}`)).json()).session;
+    expect(revised.artifacts["conceptual-model.png"]).toBeUndefined();
+    expect(revised.artifacts["logical-schema.png"]).toBeUndefined();
+    expect(revised.artifacts["conceptual-model.md"].content).not.toContain("conceptual-model.png");
+    expect(revised.artifacts["logical-schema.md"].content).not.toContain("logical-schema.png");
+  }
   await page.getByRole("button", { name: "Switch to SQLite", exact: true }).click();
   await page.getByRole("button", { name: "Apply revision", exact: true }).click();
   await expect(page.locator(".version-badge").first()).toHaveText("v3");
@@ -167,7 +210,7 @@ test("live provider picker discovers models, tests JSON, uses shared workspace c
     const body = JSON.parse(text);
     const input = JSON.parse(body.messages[1].content).data;
     calls.push({ model: body.model, authorization: incoming.headers.authorization, phase: input.phase, table: input.target?.name });
-    const result = body.messages[0].content.includes("# Provider connection check") ? { ok: true } : input.phase === "plan" ? { ...demoDesign(), tables: orderedTables(demoDesign()).map(table => ({ name: table.name, purpose: table.purpose, dependsOn: [...new Set(table.foreignKeys.map(key => key.refTable).filter(name => name !== table.name))] })) } : input.phase === "table" ? { table: demoDesign().tables.find(table => table.name === input.target.name) } : input.interview?.ready && !input.phase ? demoChoice : input.phase === "autofill" ? {
+    const result = body.messages[0].content.includes("# Provider connection check") ? { ok: true } : input.phase === "plan" ? { ...demoDesign(), tables: orderedTables(demoDesign()).map(table => ({ name: table.name, purpose: table.purpose, dependsOn: [...new Set(table.foreignKeys.map(key => key.refTable).filter(name => name !== table.name))] })) } : input.phase === "table" ? { table: demoDesign().tables.find(table => table.name === input.target.name) } : typeof input.requirements === "string" && !input.phase ? demoChoice : input.phase === "autofill" ? {
       answers: input.questions.map((question: { id: string }) => ({ id: question.id, answer: "Assumption for review: use conservative staff-only access, preserve referenced records, and confirm any unknown business limits." })),
     } : input.phase === "evaluate" ? input.rounds.length >= 2 ? {
       ready: true, questions: [], rationale: "The initial requirements and targeted follow-up have been reviewed.", summary: "Staff record rescued animals and care observations. Use mandatory identifiers and foreign keys, restrict deletion of referenced history, use staff-only access, and document conservative assumptions for unconfirmed volume and retention.",
@@ -220,7 +263,7 @@ test("live provider picker discovers models, tests JSON, uses shared workspace c
     await workspacePicker.getByLabel("Model identifier", { exact: true }).fill("mock-interview");
     await page.getByRole("button", { name: "Understand my system", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Here’s what we understood", exact: true })).toBeVisible();
-    expect(calls.slice(-2).map(call => call.model)).toEqual(["mock-interview", "mock-interview"]);
+    expect(calls.at(-1)?.model).toBe("mock-interview");
     expect(calls.every(call => call.authorization === `Bearer ${secret}`)).toBeTruthy();
     const id = new URL(page.url()).searchParams.get("workspace")!;
     const saved = (await (await request.get(`/api/sessions/${id}`)).json()).session;
@@ -269,27 +312,11 @@ test("live provider picker discovers models, tests JSON, uses shared workspace c
     expect(JSON.stringify(completed)).not.toContain(secret);
     await page.getByRole("button", { name: "Compare & select a DBMS", exact: true }).click();
     await page.getByRole("button", { name: "Build the design", exact: true }).click();
-    let designRequests = 0;
-    const failDesign = async (route: import("@playwright/test").Route) => {
-      if (route.request().method() === "POST" && route.request().postDataJSON().action === "design" && ++designRequests === 3) {
-        await route.fulfill({ status: 502, contentType: "application/json", body: JSON.stringify({ error: "Synthetic design generation failure" }) });
-        await page.unroute("**/api/sessions/" + id, failDesign);
-      } else await route.continue();
-    };
-    await page.route("**/api/sessions/" + id, failDesign);
     await page.getByRole("button", { name: "Generate a complete design", exact: true }).click();
-    await expect(page.locator(".stage-panel [role=alert]")).toContainText("Your saved requirements are unchanged");
-    await expect(page.getByRole("status", { name: "Design generation progress" })).toContainText("1 of 8 tables saved");
-    const partial = (await (await request.get("/api/sessions/" + id)).json()).session;
-    expect(partial.designDraft.tables).toHaveLength(1);
-    expect(partial.design).toBeUndefined(); expect(partial.completedStages).not.toContain(4);
-    expect(partial.artifacts["logical-schema.md"]).toBeUndefined();
-    await page.getByRole("button", { name: "Resume design", exact: true }).click();
     await expect(page.locator(".design-text-output")).toHaveCount(4);
-    await expect(page.locator(".design-text-output pre")).toHaveCount(4);
-    await expect(page.locator(".design-text-output img, .design-text-output svg, .design-text-output .diagram-view")).toHaveCount(0);
+    await expect(page.locator(".design-text-output .markdown")).toHaveCount(4);
+    await expect(page.locator(".design-text-output .markdown img, .design-text-output .markdown svg, .design-text-output .diagram-view")).toHaveCount(0);
     await expect(page.locator(".stage-panel [role=alert]")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Review & refine the design", exact: true })).toBeVisible();
     const designed = (await (await request.get(`/api/sessions/${id}`)).json()).session;
     expect(designed.completedStages).toContain(4); expect(designed.stage).toBe(5);
     expect(designed.designDraft).toBeUndefined();

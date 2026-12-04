@@ -17,9 +17,10 @@ import type { ApiKeys } from "@/lib/types";
 type Screen = "overview" | "workspaces" | "workspace" | "prompts" | "activity" | "settings";
 type Toast = { id: number; message: string; error?: boolean };
 type SystemConfig = { config: ProviderConfig; hasApiKey: boolean; savedKey?: { scope: string; hint: string; savedAt?: string }; configuredProviders: string[]; storage: { mode: string; durable: boolean; outputDirectory: string }; engines: string[] };
-const stageIcons = [MessageSquare, ListChecks, Database, Network, GitBranch, Code2];
-const stageDescriptions = ["Tell us what you’re building", "Get the requirements right", "Find the right foundation", "Make every relationship clear", "Shape it until it’s right", "Bring your database to life"];
-const stageOutputs = ["intake.md", "requirements.md", "dbms-choice.md", "conceptual-model.md", "changelog.md", "schema.sql"];
+const stageIcons = [MessageSquare, ListChecks, Database, Network, GitBranch, Code2, Terminal];
+const studioStageNames = stageNames;
+const stageDescriptions = ["Tell us what you’re building", "Get the requirements right", "Find the right foundation", "Make every relationship clear", "Shape it until it’s right", "Bring your database to life", "Load the design and explore it with SQL"];
+const stageOutputs = ["intake.md", "requirements.md", "dbms-choice.md", "conceptual-model.md", "changelog.md", "schema.sql", "temporary database"];
 const defaultConfig: ProviderConfig = { provider: "demo", model: "", baseUrl: "https://api.openai.com/v1" };
 const profileNameKey = "dba-profile-name";
 
@@ -63,7 +64,18 @@ export default function Studio() {
   const [revision, setRevision] = useState("");
   const [preview, setPreview] = useState<Artifact>();
   const [raw, setRaw] = useState(false);
+  const [collapsedParts, setCollapsedParts] = useState<Record<string, boolean>>({});
+  const isPartCollapsed = (key: string, defaultCollapsed = true) => collapsedParts[key] ?? defaultCollapsed;
+  const togglePart = (key: string, defaultCollapsed = true) => setCollapsedParts(current => ({ ...current, [key]: !(current[key] ?? defaultCollapsed) }));
   const [workspaceTab, setWorkspaceTab] = useState<"stage" | "files" | "diagram" | "history">("stage");
+  const [playgroundDbms, setPlaygroundDbms] = useState<"PostgreSQL" | "MySQL" | "SQLite" | "SQL Server">("PostgreSQL");
+  const [playgroundOpen, setPlaygroundOpen] = useState(false);
+  const [playgroundUploaded, setPlaygroundUploaded] = useState(false);
+  const [playgroundTables, setPlaygroundTables] = useState<{ name: string; rows: number }[]>([]);
+  const [playgroundQuery, setPlaygroundQuery] = useState("SELECT * FROM ");
+  const [playgroundResults, setPlaygroundResults] = useState<{ columns: string[]; rows: unknown[][]; command?: string }[]>([]);
+  const [playgroundError, setPlaygroundError] = useState("");
+  const [playgroundBusy, setPlaygroundBusy] = useState(false);
   const [prompts, setPrompts] = useState<{ name: string; content: string }[]>([]);
   const [selectedPrompt, setSelectedPrompt] = useState(0);
   const [selectedLog, setSelectedLog] = useState<string>();
@@ -266,7 +278,6 @@ export default function Studio() {
       if (Object.keys(apiKeys).length) request("/api/config").then(body => setSystem(body)).catch(() => undefined);
       if (action === "diagram" && extra.diagram) {
         const documentName = diagramArtifactNames[extra.diagram].markdown;
-        setCollapsedParts(current => ({ ...current, [documentName]: false }));
         window.setTimeout(() => document.getElementById(`design-output-${documentName}`)?.scrollIntoView({ behavior: "smooth", block: "end" }), 120);
       }
       if (action === "sql") announce(body.session.completedStages.includes(6) ? body.session.validation?.status === "passed" ? "Schema and seed executed successfully. Your database bundle is ready." : "SQL compiled. Target-engine execution is still required; see validation report." : body.session.stage === 5 ? "Validation repaired the design. Please review and approve the changed version." : "Validation failed. Review the validation report and refine the design.", body.session.validation?.status === "failed");
@@ -285,6 +296,38 @@ export default function Studio() {
     } catch (error) { announce((error as Error).message, true); }
   }
   async function copy(content: string) { try { await navigator.clipboard.writeText(content); announce("Copied to clipboard."); } catch { announce("Clipboard unavailable. Use the download instead.", true); } }
+  async function playgroundAction(action: "open" | "upload" | "refresh" | "query", sql?: string) {
+    if (!session || playgroundBusy) return;
+    setPlaygroundBusy(true); setPlaygroundError("");
+    try {
+      const body = await request(`/api/sessions/${session.id}`, { method: "POST", body: JSON.stringify({ action: `database-${action}`, dbms: playgroundDbms, ...(sql ? { sql } : {}) }) });
+      if (action === "open") { setPlaygroundOpen(true); setPlaygroundUploaded(false); setPlaygroundTables([]); setPlaygroundResults([]); }
+      else if (action === "upload" || action === "refresh") { setPlaygroundOpen(true); setPlaygroundUploaded(body.uploaded); setPlaygroundTables(body.tables); }
+      else setPlaygroundResults(body.results);
+    } catch (error) { setPlaygroundError((error as Error).message); if (action === "upload") { setPlaygroundOpen(false); setPlaygroundUploaded(false); } }
+    finally { setPlaygroundBusy(false); }
+  }
+  useEffect(() => {
+    if (!session) return;
+    const closeTemporaryDatabase = () => { void request(`/api/sessions/${session.id}`, { method: "POST", body: JSON.stringify({ action: "database-close" }) }).catch(() => undefined); };
+    if (screen === "workspace" && workspaceTab === "stage" && activeStage === 7) return closeTemporaryDatabase;
+    closeTemporaryDatabase();
+    setPlaygroundOpen(false); setPlaygroundUploaded(false); setPlaygroundTables([]); setPlaygroundResults([]);
+  }, [activeStage, screen, workspaceTab, session?.id, request]);
+  useEffect(() => {
+    if (activeStage !== 7 || playgroundOpen || !session?.choice?.comparison.length) return;
+    const suggested = session.choice.comparison.reduce((best, item) => item.score > best.score ? item : best);
+    setPlaygroundDbms(suggested.dbms);
+  }, [activeStage, playgroundOpen, session?.id, session?.choice]);
+  useEffect(() => {
+    if (!session || !playgroundOpen) return;
+    const closeOnExit = () => {
+      const token = sessionStorage.getItem("dba-access-token") || "";
+      void fetch(`/api/sessions/${session.id}`, { method: "POST", keepalive: true, headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify({ action: "database-close" }) });
+    };
+    window.addEventListener("pagehide", closeOnExit);
+    return () => window.removeEventListener("pagehide", closeOnExit);
+  }, [session?.id, playgroundOpen]);
   async function saveSettings(event: FormEvent) {
     event.preventDefault();
     setBusy("Saving settings");
@@ -339,16 +382,18 @@ export default function Studio() {
   }
   function stagePanel() {
     if (!session) return null;
-    const finished = session.completedStages.includes(activeStage as 1);
-    const locked = activeStage > session.stage && !finished;
+    const finished = activeStage <= 6 && session.completedStages.includes(activeStage as 1);
+    const locked = activeStage === 7 ? !session.completedStages.includes(6) : activeStage > session.stage && !finished;
     const Icon = stageIcons[activeStage - 1];
-    const part = (key: string, title: string, children: ReactNode) => {
+    const part = (key: string, title: string, children: ReactNode, showToggle = true) => {
+      const showPartToggle = showToggle && activeStage !== 1 && activeStage !== 4 && activeStage !== 5 && activeStage !== 6;
+      const collapsed = showPartToggle ? isPartCollapsed(key) : false;
       return <section className="stage-part" key={key} aria-label={title}>
-        <div className="stage-part-heading"><h3>{title}</h3></div>
-        <div className="stage-part-body" id={`stage-part-${key}`}>{children}</div>
+        <div className="stage-part-heading"><h3>{title}</h3>{showPartToggle && <button type="button" className="document-expand part-toggle" aria-expanded={!collapsed} onClick={() => togglePart(key)}>{collapsed ? "Show more" : "Show less"}</button>}</div>
+        <div className={`stage-part-body ${collapsed ? "collapsed" : ""}`} id={`stage-part-${key}`}>{children}</div>
       </section>;
     };
-    return <div className="stage-grid"><section className="panel stage-panel"><div className="stage-heading"><span className="stage-large-icon"><Icon size={23} /></span><div><span className="eyebrow">STAGE 0{activeStage} / 06</span><h2>{stageNames[activeStage - 1]}</h2></div><div className="stage-heading-actions"><Chip tone={finished ? "green" : locked ? "neutral" : "amber"}>{finished ? <><Check size={12} /> Complete</> : locked ? <><LockKeyhole size={11} /> Locked</> : "In progress"}</Chip>{activeStage === 2 && !locked && !session.interview.ready && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void fillAutomatically()}><Sparkles size={13} />Fill automatically</Button>}</div></div>
+    return <div className="stage-grid"><section className="panel stage-panel"><div className="stage-heading"><span className="stage-large-icon"><Icon size={23} /></span><div><span className="eyebrow">STAGE 0{activeStage} / 07</span><h2>{studioStageNames[activeStage - 1]}</h2></div><div className="stage-heading-actions"><Chip tone={activeStage === 7 && playgroundUploaded ? "green" : finished ? "green" : locked ? "neutral" : "amber"}>{activeStage === 7 && playgroundUploaded ? <><Check size={12} /> Loaded</> : finished ? <><Check size={12} /> Complete</> : locked ? <><LockKeyhole size={11} /> Locked</> : "In progress"}</Chip>{activeStage === 2 && !locked && !session.interview.ready && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void fillAutomatically()}><Sparkles size={13} />Fill automatically</Button>}</div></div>
       <div className="stage-body">
       {locked ? <div className="empty-state"><LockKeyhole size={28} /><h3>Good foundations come first.</h3><p>Complete stage {session.stage} before starting this step.</p><Button onClick={() => setActiveStage(session.stage)}>Back to current stage <ArrowLeft size={14} /></Button></div> : <>
       {activeStage === 1 && <>
@@ -357,9 +402,9 @@ export default function Studio() {
       </>}
       {activeStage === 2 && <>{session.interview.ready ? <div className="interview-complete"><span className="success-icon"><CheckCheck size={25} /></span><h3>A clearer picture. A stronger foundation.</h3><p>{session.interview.rationale}</p><div className="info-note"><MessageSquare size={16} /><span>{session.interview.rounds.length} rounds completed, including a final review. All seven requirement categories covered.</span></div><Button onClick={() => setActiveStage(3)}>Find the right DBMS <ArrowRight size={15} /></Button></div> : <><p className="stage-intro">{session.interview.rounds.length ? "A few thoughtful follow-ups, based on your answers. We’ll decide when the requirements are complete." : "Let’s get the important details right. Seven perspectives, one complete picture."}</p><div className="interview-round"><span className="status-dot" /> Round {session.interview.rounds.length + 1} <span>·</span> {session.interview.pending.length} questions{session.mode === "demo" && <button onClick={() => cacheInterviewAnswers(session, Object.fromEntries(session.interview.pending.map(question => [question.id, demoAnswers[question.id] || ""])))}>Fill example answers <Sparkles size={12} /></button>}</div>{session.interview.rounds.length > 0 && <div className="info-note" role="status"><MessageSquare size={16} /><span>More detail is needed before stage 3: {session.interview.rationale}</span></div>}<p className="helper-text">Automatic answers are editable drafts. Review any assumptions before submitting. At least one follow-up round is required.</p>{interviewError && <p className="provider-result provider-error" role="alert">{interviewError} Your answers are kept; correct the issue and retry.</p>}<form onSubmit={event => { event.preventDefault(); void run("interview", { answers }); }}><div className="question-list">{session.interview.pending.map((question, index) => <label className="question" key={question.id}><span className="question-category"><span>{String(index + 1).padStart(2, "0")}</span>{question.category}</span><b>{question.question}</b><textarea disabled={Boolean(busy)} required minLength={2} maxLength={12000} value={answers[question.id] || ""} onChange={event => { const next = { ...answers, [question.id]: event.target.value }; cacheInterviewAnswers(session, next); }} placeholder={question.hint} rows={3} /></label>)}</div><Button type="submit" disabled={Boolean(busy)}><Sparkles size={15} /> {session.interview.rounds.length ? "Review follow-up answers" : "Review my answers"}<ArrowRight size={15} /></Button></form></>}</>}
       {activeStage === 3 && <>
-        {part("recommendation", "Recommended foundation", session.choice ? <div className="selected-engine"><span><Database size={28} /></span><div><small>RECOMMENDED FOUNDATION</small><h2>{session.choice.selected}</h2></div><Check size={21} /></div> : <><p className="stage-intro">The best database is the one that fits your workload—not just the most popular option.</p><div className="engine-options">{["PostgreSQL", "MySQL / MariaDB", "SQLite", "SQL Server"].map(name => <div key={name}><Database size={19} /><b>{name}</b><span>Compared against your needs</span></div>)}</div></>)}
+        {part("recommendation", "Recommended foundation", session.choice ? <div className="selected-engine"><span><Database size={28} /></span><div><small>RECOMMENDED FOUNDATION</small><h2>{session.choice.selected}</h2></div><Check size={21} /></div> : <><p className="stage-intro">The best database is the one that fits your workload—not just the most popular option.</p><div className="engine-options">{["PostgreSQL", "MySQL / MariaDB", "SQLite", "SQL Server"].map(name => <div key={name}><Database size={19} /><b>{name}</b><span>Compared against your needs</span></div>)}</div></>, false)}
         {part("rationale", "Why it fits", session.choice ? <p className="body-copy">{session.choice.rationale}</p> : <p className="helper-text">The rationale appears here after the DBMS review.</p>)}
-        {part("comparison", "Requirements comparison", session.choice ? <div className="engine-comparison">{session.choice.comparison.map(item => <div key={item.dbms}><span><b>{item.dbms}</b><small>{item.verdict}</small></span><span className="score-track"><i style={{ width: `${item.score * 10}%` }} /></span><b>{item.score}<small>/10</small></b></div>)}</div> : <p className="helper-text">All four engines are scored here against your confirmed requirements.</p>)}
+        {part("comparison", "Requirements comparison", session.choice ? <div className="engine-comparison">{session.choice.comparison.map(item => <div key={item.dbms}><span><b>{item.dbms}</b><small>{item.verdict}</small></span><span className="score-track"><i style={{ width: `${item.score * 10}%` }} /></span><b>{item.score}<small>/10</small></b></div>)}</div> : <p className="helper-text">All four engines are scored here against your confirmed requirements.</p>, false)}
         <div className="stage-part-actions">{session.choice ? <Button onClick={() => setActiveStage(4)}>Build the design <ArrowRight size={15} /></Button> : <Button disabled={Boolean(busy)} onClick={() => void run("selection")}><Sparkles size={15} /> Compare & select a DBMS <ArrowRight size={15} /></Button>}</div>
       </>}
       {activeStage === 4 && <>
@@ -367,9 +412,11 @@ export default function Studio() {
         {designError && <p className="provider-result provider-error" role="alert">{designError} Your saved requirements are unchanged. Completed design parts are kept. Resume generation or adjust the model in Agent configuration.</p>}
         {session.design ? <div className="design-text-outputs">{designOutputs.map((output, index) => {
           const imageName = output.name === "conceptual-model.md" ? "conceptual-model.png" : output.name === "logical-schema.md" ? "logical-schema.png" : "";
+          const collapseKey = `design:${output.name}`;
+          const collapsed = isPartCollapsed(collapseKey);
           return <section className="design-text-output" key={output.name} id={`design-output-${output.name}`} aria-label={output.title}>
-            <div className="design-text-heading"><h3>{index + 1}. {output.title}</h3><div className="design-text-actions">{imageName && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void run("diagram", { diagram: imageName.startsWith("conceptual") ? "conceptual" : "logical" })}><ImageIcon size={14} /> {session.artifacts[imageName] ? "Redraw image" : "Draw image"}</Button>}</div></div>
-            <div className="stage-part-body"><div className="design-output-markdown"><Markdown content={output.content} artifactBase={`/api/sessions/${session.id}/artifacts/`} /></div></div>
+            <div className="design-text-heading"><h3>{index + 1}. {output.title}</h3><div className="design-text-actions"><button type="button" className="document-expand" aria-expanded={!collapsed} onClick={() => togglePart(collapseKey)}>{collapsed ? "Show more" : "Show less"}</button>{imageName && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void run("diagram", { diagram: imageName.startsWith("conceptual") ? "conceptual" : "logical" })}><ImageIcon size={14} /> {session.artifacts[imageName] ? "Redraw image" : "Draw image"}</Button>}</div></div>
+            <div className={`stage-part-body ${collapsed ? "collapsed" : ""}`}><div className="design-output-markdown"><Markdown content={output.content} artifactBase={`/api/sessions/${session.id}/artifacts/`} /></div></div>
           </section>;
         })}</div> : <>
           {session.mode === "live" && <><p className="helper-text">Built in small, saved parts: a compact table plan, then one table per request. Retries resume from the last saved part. The four documents are compiled locally after the tables pass validation.</p>{session.designDraft && <div className="info-note" role="status" aria-label="Design generation progress"><ListChecks size={17} /><span><b>{session.designDraft.tables.length} of {session.designDraft.plan.tables.length} tables saved.</b> You can reload and resume without regenerating saved tables.</span></div>}</>}
@@ -388,6 +435,14 @@ export default function Studio() {
           {part("files", "What gets generated", <><p className="stage-intro">From a considered design to executable SQL. Realistic data, safe insertion order, and transparent validation.</p><div className="sql-file-cards"><div><FileCode2 size={25} /><h3>schema.sql</h3><p>Tables, keys, constraints & indexes</p></div><div><Braces size={25} /><h3>seed.sql</h3><p>Meaningful, constraint-safe sample data</p></div></div></>)}
           {part("validation", "Validation report", <>{session.validation ? <div className={`validation-result validation-${session.validation.status}`}><div><ShieldCheck size={23} /><span><b>{session.validation.status === "passed" ? "Executed. Checked. Ready." : session.validation.status === "structural" ? "Compiled, not engine-executed" : "Validation found a problem"}</b><small>{session.validation.engine} · {session.validation.durationMs} ms · {session.validation.attempts} attempt(s)</small></span></div>{session.validation.checks.map(check => <p key={check.name}>{check.passed ? <Check size={13} /> : <X size={13} />}<b>{check.name}</b><span>{check.detail}</span></p>)}</div> : <p className="helper-text">The validation report appears after SQL generation. PostgreSQL and SQLite execute in isolated engines; MySQL and SQL Server receive structural checks only.</p>}</>)}
           {part("download", "Run and export", <>{!session.completedStages.includes(6) ? <Button disabled={Boolean(busy)} onClick={() => void run("sql")}><Terminal size={15} /> Generate & validate SQL <ArrowRight size={15} /></Button> : <div className="button-row"><Button onClick={() => void download()}><Download size={16} /> Download complete bundle</Button><Button kind="secondary" disabled={Boolean(busy)} onClick={() => void run("sql")}>Revalidate <ShieldCheck size={15} /></Button></div>}<p className="helper-text">No production database is touched. Run the exported files in an existing empty database.</p></>)}
+        </>}
+      </>}
+      {activeStage === 7 && <>
+        {locked ? <div className="empty-state"><LockKeyhole size={28} /><h3>Generate and validate SQL first.</h3><p>Complete stage 6 before creating a temporary database.</p><Button onClick={() => setActiveStage(6)}>Go to SQL generation <ArrowLeft size={14} /></Button></div> : <>
+          <p className="stage-intro">Choose an engine, load the approved schema and sample data, then inspect tables and run your own SQL. The temporary database is cleared when you leave this stage or close the tab.</p>
+          {(() => { const suggested = session.choice?.comparison.reduce((best, item) => item.score > best.score ? item : best, session.choice.comparison[0]); return <div className="database-launch panel"><div><span className="eyebrow">HIGHEST REQUIREMENTS SCORE</span><h3>{suggested?.dbms || session.choice?.selected || "Choose a database"} <span className="score-badge">{suggested?.score ?? "—"}/10</span></h3><p>{suggested?.verdict || session.choice?.rationale}</p></div><div className="database-picker"><label htmlFor="playground-dbms">Database engine</label><select id="playground-dbms" value={playgroundDbms} disabled={playgroundOpen} onChange={event => setPlaygroundDbms(event.target.value as typeof playgroundDbms)}>{["PostgreSQL", "MySQL", "SQLite", "SQL Server"].map(name => <option key={name} value={name}>{name}{name === suggested?.dbms ? " · Suggested" : ""}{name === "MySQL" || name === "SQL Server" ? " · server required" : ""}</option>)}</select><Button disabled={playgroundBusy || playgroundOpen} onClick={() => void playgroundAction("open")}><Database size={15} /> Create empty database</Button>{playgroundOpen && !playgroundUploaded && <Button kind="secondary" disabled={playgroundBusy} onClick={() => void playgroundAction("upload")}><ArrowDownToLine size={15} /> Upload schema & seed</Button>}</div></div>; })()}
+          {playgroundOpen && <div className="database-workbench"><section className="panel database-browser"><div className="panel-header"><div><span className="eyebrow">DATABASE CONTENTS</span><h3>{playgroundDbms}</h3></div><Button kind="secondary" disabled={playgroundBusy} onClick={() => void playgroundAction("refresh")}><ArrowDown size={14} /> Refresh</Button></div>{!playgroundUploaded ? <div className="output-pending"><Database size={25} /><p>Empty temporary database</p><small>Upload schema.sql and seed.sql to populate it.</small></div> : playgroundTables.length ? <div className="database-table-list">{playgroundTables.map(table => <button key={table.name} onClick={() => setPlaygroundQuery(`SELECT * FROM "${table.name}" LIMIT 100;`)}><Database size={15} /><b>{table.name}</b><span>{table.rows} rows</span><ChevronRight size={14} /></button>)}</div> : <div className="output-pending"><Database size={25} /><p>No tables found</p></div>}</section><section className="panel database-console"><div className="panel-header"><div><span className="eyebrow">SQL CONSOLE</span><h3>Explore your data</h3></div><Chip>{playgroundDbms}</Chip></div><label className="field-label" htmlFor="playground-query">Type a query</label><textarea id="playground-query" className="database-query-input" value={playgroundQuery} onChange={event => setPlaygroundQuery(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void playgroundAction("query", playgroundQuery); } }} placeholder="SELECT * FROM your_table LIMIT 100;" disabled={!playgroundUploaded || playgroundBusy} /><div className="database-console-actions"><small>Ctrl/Cmd + Enter to run</small><Button disabled={!playgroundUploaded || playgroundBusy || !playgroundQuery.trim()} onClick={() => void playgroundAction("query", playgroundQuery)}><Terminal size={15} />Run query</Button></div>{playgroundResults.map((result, index) => <div className="database-result" key={index}>{result.columns.length ? <div className="database-result-scroll"><table><thead><tr>{result.columns.map(column => <th key={column}>{column}</th>)}</tr></thead><tbody>{result.rows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((value, cellIndex) => <td key={cellIndex}>{value === null ? <i>NULL</i> : typeof value === "object" ? JSON.stringify(value) : String(value)}</td>)}</tr>)}</tbody></table>{!result.rows.length && <small>Query returned no rows.</small>}</div> : <p>{result.command || "Statement completed."}</p>}</div>)}</section></div>}
+          {playgroundError && <p className="provider-result provider-error" role="alert">{playgroundError}</p>}
         </>}
       </>}
       </>}

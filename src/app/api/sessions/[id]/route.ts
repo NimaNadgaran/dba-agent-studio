@@ -5,7 +5,9 @@ import { readSession, saveSession, withSessionLock } from "@/lib/store";
 import { readSavedKey, saveKey } from "@/lib/key-store";
 import { credentialScope } from "@/lib/provider-catalog";
 import { AppError, agentConfigsSchema, apiKeysSchema, diagramKinds, providerSchema } from "@/lib/types";
-import { draftInterviewAnswers, saveInterviewDraft, transition } from "@/lib/workflow";
+import { draftInterviewAnswers, saveInterviewDraft, transition, type WorkflowAction } from "@/lib/workflow";
+import { closePlayground, inspectDatabase, openPlayground, runQuery, uploadSql } from "@/lib/database-playground";
+import { generateSQL } from "@/lib/design";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,11 +19,28 @@ export async function GET(request: NextRequest, { params }: Params) {
 export async function POST(request: NextRequest, { params }: Params) {
   try {
     authorize(request);
-    const body = await readBody(request, z.object({ action: z.enum(["save-interview-draft", "autofill", "intake", "interview", "selection", "design", "revision", "diagram", "approve", "sql", "config"]), version: z.number().int().min(1), answers: z.record(z.string(), z.string().max(12000)).optional(), request: z.string().max(12000).optional(), diagram: z.enum(diagramKinds).optional(), config: providerSchema.optional(), agentConfigs: agentConfigsSchema.optional(), apiKeys: apiKeysSchema.optional(), apiKey: z.string().max(1000).optional() }));
+    const body = await readBody(request, z.object({ action: z.enum(["save-interview-draft", "autofill", "intake", "interview", "selection", "design", "revision", "diagram", "approve", "sql", "config", "database-open", "database-upload", "database-refresh", "database-query", "database-close"]), version: z.number().int().min(1).optional(), dbms: z.enum(["PostgreSQL", "MySQL", "SQLite", "SQL Server"]).optional(), sql: z.string().max(20000).optional(), answers: z.record(z.string(), z.string().max(12000)).optional(), request: z.string().max(12000).optional(), diagram: z.enum(diagramKinds).optional(), config: providerSchema.optional(), agentConfigs: agentConfigsSchema.optional(), apiKeys: apiKeysSchema.optional(), apiKey: z.string().max(1000).optional() }));
     const id = (await params).id;
+    if (body.action.startsWith("database-")) {
+      if (body.action === "database-close") { await closePlayground(id); return NextResponse.json({ closed: true }); }
+      const current = await readSession(id);
+      if (!current.completedStages.includes(6) || !current.design || !current.choice) throw new AppError("Complete SQL generation before opening the temporary database.", 409);
+      if (body.action === "database-open") {
+        if (!body.dbms) throw new AppError("Choose a database engine.");
+        return NextResponse.json(await openPlayground(id, body.dbms));
+      }
+      if (body.action === "database-refresh") return NextResponse.json(await inspectDatabase(id));
+      if (body.action === "database-query") {
+        if (!body.dbms || !body.sql?.trim()) throw new AppError("Enter a query and select the open database.");
+        return NextResponse.json({ results: await runQuery(id, body.dbms, body.sql) });
+      }
+      if (!body.dbms) throw new AppError("Choose a database engine.");
+      const { schema, seed } = generateSQL(current.design, body.dbms);
+      return NextResponse.json(await uploadSql(id, body.dbms, schema, seed));
+    }
     return await withSessionLock(id, async () => {
       const session = await readSession(id);
-      if (session.version !== body.version) throw new AppError("This workspace changed in another tab. Reload it before continuing.", 409);
+      if (body.version === undefined || session.version !== body.version) throw new AppError("This workspace changed in another tab. Reload it before continuing.", 409);
       const providedKeys = body.apiKeys ?? (body.apiKey ? { [credentialScope(session.config)]: body.apiKey } : {});
       const providedKey = providedKeys[credentialScope(session.config)] || Object.values(providedKeys)[0];
       if (providedKey) await saveKey(credentialScope(session.config), providedKey);
@@ -41,7 +60,7 @@ export async function POST(request: NextRequest, { params }: Params) {
           await saveSession(session);
           return NextResponse.json({ session, answers });
         }
-        await transition(session, { ...body, action: body.action, apiKeys });
+        await transition(session, { ...body, action: body.action as WorkflowAction["action"], apiKeys });
       }
       catch (error) {
         original.logs = session.logs;

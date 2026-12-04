@@ -137,7 +137,7 @@ export type Session = {
   validation?: Validation; validationHistory: Validation[];
 };
 export type SessionSummary = Pick<Session, "id" | "title" | "description" | "createdAt" | "updatedAt" | "stage" | "completedStages" | "mode" | "designVersion" | "approvedAt" | "version"> & { tables: number; artifacts: number; dbms?: DBMS };
-export const stageNames = ["System intake", "Requirements interview", "DBMS selection", "Design documentation", "Review & refine", "SQL generation"];
+export const stageNames = ["System intake", "Requirements interview", "DBMS selection", "Design documentation", "Review & refine", "SQL generation", "Database playground"];
 
 export class AppError extends Error {
   constructor(message: string, public status = 400) { super(message); }

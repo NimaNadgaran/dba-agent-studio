@@ -1,6 +1,6 @@
 # DBA Agent Studio
 
-A local-first, LLM-powered database-design studio with adaptive interviews, relational DBMS comparison, consistent design documents and diagrams, iterative revisions, and validated SQL exports. It implements the six-stage course assignment; the original PDF is kept locally outside this repository.
+A local-first, LLM-powered database-design studio with adaptive interviews, relational DBMS comparison, consistent design documents and diagrams, iterative revisions, validated SQL exports, and a temporary database playground. The original six-stage course assignment is followed by a seventh playground stage; the original PDF is kept locally outside this repository.
 
 Public repository: [NimaNadgaran/dba-agent-studio](https://github.com/NimaNadgaran/dba-agent-studio). The first commit preserves the offline baseline with the message `first sprint with no real api agent`. No hosting deployment is performed.
 
@@ -123,6 +123,12 @@ That command executes PostgreSQL validation, writes a resumable local workspace,
 - Seed data covers every table (at least three rows) with meaningful synthetic values. Seeds are intended for one initial run, not repeated insertion into an already-seeded database.
 - Structural checks and successful execution do not mathematically prove 3NF, completeness, security, performance, or concurrency correctness. Read the normalization/business-rule notes. Cross-row booking overlap, authorization, retention jobs, plan immutability, and payments need real application/transaction enforcement. The SQL does not falsely claim to implement those with row CHECKs.
 - The deliberately bounded compiler rejects cyclic inter-table FKs and unsafe/unsupported CHECK functions. Maximum 30 tables, 50 columns/table, and 30 seed rows/table. Complex vendor-specific features/triggers, partial indexes, sequences, stored procedures and row-level security are not synthesized. Request a supported normalized alternative or extend the compiler deliberately.
+
+## Temporary database playground
+
+Stage 7 opens a per-workspace, in-memory database after SQL generation. The highest-scoring engine is suggested, and the user can choose another engine. Upload executes the approved canonical design's dialect-specific schema and seed, then shows table names and row counts beside a SQL console. Refresh reloads the table list; Ctrl/Cmd+Enter runs a query. Leaving the stage or tab closes the engine, and a 15-minute idle timeout clears abandoned sessions. These databases are separate from the PostgreSQL service installed on the development machine.
+
+PostgreSQL runs in PGlite and SQLite in sql.js, so both work locally without a database server. MySQL and SQL Server remain selectable but require an engine installation and are unavailable in the current development environment; the playground reports that instead of pretending to execute their SQL. Configure/install those engines before using those choices.
 
 ## Persistence and private data
 

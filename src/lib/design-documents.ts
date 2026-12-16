@@ -1,9 +1,37 @@
 import { automaticIndexes, columnDomainChecks, relationshipIsUnique, sqlType } from "./design";
 import { diagramArtifactNames } from "./diagram-contract";
 import { withProvenance } from "./provenance";
-import type { Session, Table } from "./types";
+import type { DesignDraft, Session, Table } from "./types";
 
 export const designDocumentNames = ["conceptual-model.md", "logical-schema.md", "normalization.md", "assumptions.md"];
+export const designDocumentTitles = ["Conceptual model", "Logical schema", "Normalization analysis", "Assumptions and remaining ambiguity"];
+
+export function designDocumentInput(session: Session, index: number) {
+  const design = session.design!;
+  const tables = design.tables;
+  if (index === 0) return { name: design.name, overview: design.overview, entities: tables.map(table => ({ name: table.name, purpose: table.purpose, attributes: table.columns.slice(0, 16).map(column => column.name), relationships: table.foreignKeys.map(key => `${key.columns.join(", ")} -> ${key.refTable}(${key.refColumns.join(", ")})`) })), businessRules: design.businessRules.slice(0, 10) };
+  if (index === 1) return { dbms: session.choice!.selected, tables: tables.map(table => ({ name: table.name, columns: table.columns.map(column => `${column.name} ${sqlType(column, session.choice!.selected)}${column.nullable ? " nullable" : " required"}`), primaryKey: table.primaryKey, unique: table.unique, foreignKeys: table.foreignKeys.map(key => ({ columns: key.columns, table: key.refTable, references: key.refColumns, onDelete: key.onDelete })), checks: table.checks.map(check => check.name + ": " + check.expression), indexes: table.indexes.map(index => ({ name: index.name, columns: index.columns, unique: index.unique })) })) };
+  if (index === 2) return { tables: tables.map(table => ({ name: table.name, functionalDependencies: table.functionalDependencies.slice(0, 8), normalization: table.normalization })), denormalizations: design.denormalizations };
+  return { assumptions: design.assumptions, businessRules: design.businessRules, security: design.security, pendingQuestions: session.interview.pending.map(question => question.question), deferredAnswers: session.interview.rounds.flatMap(round => round.questions.filter(question => /unknown|not sure|unsure|not decided|later/i.test(round.answers[question.id] ?? "")).map(question => ({ question: question.question, answer: round.answers[question.id] }))) };
+}
+
+export function designDraftTextOutputs(draft: DesignDraft) {
+  const completed = new Map(draft.tables.map(table => [table.name, table]));
+  const status = (name: string) => completed.has(name) ? "generated" : "waiting for its table request";
+  const outputs = [
+    { name: designDocumentNames[0], title: "Conceptual model", content: ["# Conceptual model (draft)", draft.plan.name, draft.plan.overview, "## Entities", ...draft.plan.tables.map(table => `- **${table.name}** — ${table.purpose} (${status(table.name)}).`), "## Relationships", ...draft.tables.flatMap(table => table.foreignKeys.map(key => `- ${table.name} references ${key.refTable} through ${key.columns.join(", ")}.`))].join("\n\n") },
+    { name: designDocumentNames[1], title: "Logical schema", content: ["# Logical schema (draft)", ...draft.plan.tables.map(planned => {
+      const table = completed.get(planned.name);
+      return table ? `## ${table.name}\n\n${table.purpose}\n\n${table.columns.map(column => `- ${column.name}: ${column.type}${column.nullable ? " (optional)" : " (required)"} — ${column.description}`).join("\n")}\n\nPrimary key: ${table.primaryKey.join(", ")}.` : `## ${planned.name}\n\n${planned.purpose}\n\nWaiting for this table's design request.`;
+    })].join("\n\n") },
+    { name: designDocumentNames[2], title: "Normalization analysis", content: ["# Normalization analysis (draft)", ...draft.plan.tables.map(planned => {
+      const table = completed.get(planned.name);
+      return table ? `## ${table.name}\n\nFunctional dependencies: ${table.functionalDependencies.join("; ")}\n\n${table.normalization}` : `## ${planned.name}\n\nWaiting for this table's design request.`;
+    })].join("\n\n") },
+    { name: designDocumentNames[3], title: "Assumptions and remaining ambiguity", content: ["# Assumptions and remaining ambiguity (draft)", "## Assumptions", paragraphs(draft.plan.assumptions), "## Business rules", paragraphs(draft.plan.businessRules), "## Security", paragraphs(draft.plan.security), "## Deliberate denormalization", paragraphs(draft.plan.denormalizations), `\n${completed.size} of ${draft.plan.tables.length} tables generated.`].join("\n\n") },
+  ];
+  return outputs;
+}
 
 export function deferredDecisionsMarkdown(session: Session) {
   const decisions = [
@@ -79,9 +107,9 @@ export function designTextOutputs(session: Session): { name: string; title: stri
     session.mode === "demo" ? "This is the labelled offline coworking example, not an AI interpretation of an arbitrary brief." : "This model-generated design requires human domain review before production use.",
   ].join("\n\n");
   return [
-    { name: designDocumentNames[0], title: "Conceptual model", content: withDiagram(session, withProvenance(session, designDocumentNames[0], conceptual), "conceptual") },
-    { name: designDocumentNames[1], title: "Logical schema", content: withDiagram(session, withProvenance(session, designDocumentNames[1], logical), "logical") },
-    { name: designDocumentNames[2], title: "Normalization analysis", content: withProvenance(session, designDocumentNames[2], normalization) },
-    { name: designDocumentNames[3], title: "Assumptions and remaining ambiguity", content: withProvenance(session, designDocumentNames[3], assumptions) },
+    { name: designDocumentNames[0], title: "Conceptual model", content: withDiagram(session, withProvenance(session, designDocumentNames[0], session.designTextParts?.find(part => part.name === designDocumentNames[0])?.content ?? conceptual), "conceptual") },
+    { name: designDocumentNames[1], title: "Logical schema", content: withDiagram(session, withProvenance(session, designDocumentNames[1], session.designTextParts?.find(part => part.name === designDocumentNames[1])?.content ?? logical), "logical") },
+    { name: designDocumentNames[2], title: "Normalization analysis", content: withProvenance(session, designDocumentNames[2], session.designTextParts?.find(part => part.name === designDocumentNames[2])?.content ?? normalization) },
+    { name: designDocumentNames[3], title: "Assumptions and remaining ambiguity", content: withProvenance(session, designDocumentNames[3], session.designTextParts?.find(part => part.name === designDocumentNames[3])?.content ?? assumptions) },
   ];
 }

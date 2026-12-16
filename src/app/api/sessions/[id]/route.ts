@@ -8,6 +8,7 @@ import { AppError, agentConfigsSchema, apiKeysSchema, diagramKinds, providerSche
 import { draftInterviewAnswers, reasonableInterviewAnswers, saveInterviewDraft, transition, type WorkflowAction } from "@/lib/workflow";
 import { closePlayground, inspectDatabase, openPlayground, runQuery, uploadSql } from "@/lib/database-playground";
 import { generateSQL } from "@/lib/design";
+import { designDraftTextOutputs } from "@/lib/design-documents";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -19,7 +20,7 @@ export async function GET(request: NextRequest, { params }: Params) {
 export async function POST(request: NextRequest, { params }: Params) {
   try {
     authorize(request);
-    const body = await readBody(request, z.object({ action: z.enum(["save-interview-draft", "autofill", "reasonable-autofill", "intake", "interview", "selection", "design", "revision", "diagram", "approve", "sql", "config", "database-open", "database-upload", "database-refresh", "database-query", "database-close"]), version: z.number().int().min(1).optional(), dbms: z.enum(["PostgreSQL", "MySQL", "SQLite", "SQL Server"]).optional(), sql: z.string().max(20000).optional(), answers: z.record(z.string(), z.string().max(12000)).optional(), request: z.string().max(12000).optional(), diagram: z.enum(diagramKinds).optional(), config: providerSchema.optional(), agentConfigs: agentConfigsSchema.optional(), apiKeys: apiKeysSchema.optional(), apiKey: z.string().max(1000).optional() }));
+    const body = await readBody(request, z.object({ action: z.enum(["save-interview-draft", "autofill", "reasonable-autofill", "intake", "interview", "selection", "design", "design-document", "revision", "diagram", "approve", "sql", "config", "database-open", "database-upload", "database-refresh", "database-query", "database-close"]), version: z.number().int().min(1).optional(), part: z.number().int().min(0).max(3).optional(), dbms: z.enum(["PostgreSQL", "MySQL", "SQLite", "SQL Server"]).optional(), sql: z.string().max(20000).optional(), answers: z.record(z.string(), z.string().max(12000)).optional(), request: z.string().max(12000).optional(), diagram: z.enum(diagramKinds).optional(), config: providerSchema.optional(), agentConfigs: agentConfigsSchema.optional(), apiKeys: apiKeysSchema.optional(), apiKey: z.string().max(1000).optional() }));
     const id = (await params).id;
     if (body.action.startsWith("database-")) {
       if (body.action === "database-close") { await closePlayground(id); return NextResponse.json({ closed: true }); }
@@ -70,7 +71,11 @@ export async function POST(request: NextRequest, { params }: Params) {
       }
       catch (error) {
         original.logs = session.logs;
-        if (session.designDraft) original.designDraft = session.designDraft;
+        if (session.designDraft) {
+          original.designDraft = session.designDraft;
+          original.designTextParts = designDraftTextOutputs(session.designDraft);
+        }
+        if (session.designTextParts) original.designTextParts = session.designTextParts;
         await saveSession(original);
         return NextResponse.json({ error: error instanceof Error ? error.message : "Stage failed.", session: original }, { status: error instanceof AppError ? error.status : 500 });
       }

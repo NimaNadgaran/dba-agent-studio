@@ -104,7 +104,7 @@ function tokenCount(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-export async function callModel<T>(session: Session, stage: string, schema: z.ZodType<T>, input: unknown, apiKey?: string | ApiKeys, validate?: (result: T) => void, options?: { prompt: "design-plan" | "design-table" | "diagram"; label: string }): Promise<T> {
+export async function callModel<T>(session: Session, stage: string, schema: z.ZodType<T>, input: unknown, apiKey?: string | ApiKeys, validate?: (result: T) => void, options?: { prompt: "design-plan" | "design-table" | "design-document" | "diagram"; label: string }): Promise<T> {
   const config = session.config;
   providerReady(config, apiKey);
   if (config.provider === "demo") throw new AppError("Offline mode only supports its clearly labelled example. Use a live provider for arbitrary briefs.");
@@ -118,13 +118,16 @@ export async function callModel<T>(session: Session, stage: string, schema: z.Zo
   const fastInterview = stage === "interview";
   const compactSelection = stage === "selection";
   const perTable = options?.prompt === "design-table";
+  const designPlan = options?.prompt === "design-plan";
+  const designDocument = options?.prompt === "design-document";
+  const nonThinkingQwen = (stage === "design" || stage === "diagram") && matchingPreset(config)?.id === "gapgpt" && /(?:^|[\/])qwen[\w.:-]*/i.test(config.model);
   const diagram = options?.prompt === "diagram";
   const maxAttempts = fastInterview ? 1 : compactSelection ? 2 : perTable ? Math.max(2, Math.min(4, Number(process.env.LLM_MAX_ATTEMPTS) || 3)) : Math.max(1, Math.min(options ? 2 : 4, Number(process.env.LLM_MAX_ATTEMPTS) || 3));
   const stageLabel = options?.label || stage;
   const largeOutput = ["design", "revision", "repair"].includes(stage);
   const outputLimit = Math.max(1024, Math.min(65536, Math.floor(Number(process.env.LLM_DESIGN_MAX_TOKENS) || 32768)));
   const selectionCeiling = Math.max(1024, Math.min(8192, Math.floor(Number(process.env.LLM_SELECTION_MAX_TOKENS) || 4096)));
-  const growsOnRetry = largeOutput || Boolean(options && !diagram);
+  const growsOnRetry = !designPlan && !designDocument && (largeOutput || Boolean(options && !diagram));
   let selectionTokens = Math.min(2048, selectionCeiling);
   let outputTokens = Math.min(8192, outputLimit);
   const timeoutMs = Math.max(5000, Math.min(180000, Number(process.env.LLM_TIMEOUT_MS) || (options ? (perTable ? 180000 : 120000) : largeOutput ? 180000 : 90000)));
@@ -138,18 +141,18 @@ export async function callModel<T>(session: Session, stage: string, schema: z.Zo
     attempts = attempt;
     const started = Date.now();
     const user = JSON.stringify({ data: input, ...(correction ? { correctionRequired: correction } : {}) });
-    const messages = [{ role: "system", content: `${common}\n\n${prompt}\n\n${contract}\n\n${selectionContract}` }, { role: "user", content: user }];
+    const messages = [{ role: "system", content: `${nonThinkingQwen ? "/no_think\n" : ""}${common}\n\n${prompt}\n\n${contract}\n\n${selectionContract}` }, { role: "user", content: user }];
     let output = "";
     let modelResponse = false;
     const trace: Pick<CallLog, "subtask" | "maxOutputTokens" | "httpStatus" | "finishReason" | "resolvedModel" | "usage"> = {
       subtask: options?.label,
-      maxOutputTokens: fastInterview ? 1600 : compactSelection ? selectionTokens : largeOutput ? outputTokens : undefined,
+      maxOutputTokens: fastInterview ? 1600 : compactSelection ? selectionTokens : designPlan ? 2200 : designDocument ? 1600 : largeOutput ? outputTokens : undefined,
     };
     const log = (status: CallLog["status"], error?: string) => session.logs.push({ ...trace, id: randomUUID(), at: new Date().toISOString(), stage, provider: matchingPreset(config)?.id || config.provider, model: config.model, baseUrl: config.baseUrl, attempt, durationMs: Date.now() - started, status, input: redact(JSON.stringify(messages)), output: redact(output), error });
     try {
       const response = await fetch(endpoint(config), {
         method: "POST", redirect: "error", headers: { "Content-Type": "application/json", ...(secret ? { Authorization: `Bearer ${secret}` } : {}) },
-        body: JSON.stringify({ model: config.model, messages, response_format: { type: "json_object" }, ...(trace.maxOutputTokens ? { max_tokens: trace.maxOutputTokens } : {}) }),
+        body: JSON.stringify({ model: config.model, messages, response_format: { type: "json_object" }, ...(nonThinkingQwen ? { enable_thinking: false, chat_template_kwargs: { enable_thinking: false }, reasoning_effort: "none", thinking: { type: "disabled" } } : {}), ...(trace.maxOutputTokens ? { max_tokens: trace.maxOutputTokens } : {}) }),
         signal: AbortSignal.timeout(requestTimeout),
       });
       trace.httpStatus = response.status;
@@ -179,7 +182,9 @@ export async function callModel<T>(session: Session, stage: string, schema: z.Zo
         const requestedTokens = trace.maxOutputTokens ?? outputTokens;
         const usedTokens = trace.usage?.outputTokens;
         const capNote = usedTokens !== undefined && usedTokens < requestedTokens ? ` The provider reported only ${usedTokens} output tokens for a ${requestedTokens}-token request, so it may cap this model lower.` : "";
-        throw new Error(largeOutput || perTable
+        throw new Error(designPlan || designDocument
+          ? `The ${stageLabel} response stopped at its ${requestedTokens}-token limit before the JSON was complete.${capNote} Reduce the design scope or choose a model that produces shorter answers.`
+          : largeOutput || perTable
           ? `The ${stageLabel} response stopped at the ${requestedTokens}-token output limit before the JSON was complete.${capNote} Raise LLM_DESIGN_MAX_TOKENS (current ceiling ${outputLimit}) or choose a model with a larger output limit.`
           : compactSelection
             ? `The selection response hit the ${requestedTokens}-token output cap before the JSON was complete. Increase LLM_SELECTION_MAX_TOKENS or choose a model with a larger output limit.`

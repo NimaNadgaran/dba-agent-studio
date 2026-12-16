@@ -353,6 +353,9 @@ test("stage 4 resumes a saved draft, builds tables in dependency waves, and comp
     session.interview.summary = "Members book rooms and staff manage bookings.";
     session.designDraft = { plan, tables: [] };
     await transition(session, { action: "design", apiKey: "synthetic-key" });
+    assert.ok(session.designDraft?.tables.length);
+    assert.ok(session.designDraft!.tables.length < design.tables.length);
+    while (!session.design) await transition(session, { action: "design", apiKey: "synthetic-key" });
     const requested = calls.map(call => JSON.parse((call.messages as { content: string }[])[1].content).data.target.name);
     assert.equal(requested.length, design.tables.length);
     assert.deepEqual([...requested].sort(), design.tables.map(table => table.name).sort());
@@ -362,6 +365,43 @@ test("stage 4 resumes a saved draft, builds tables in dependency waves, and comp
     assert.equal(session.stage, 5);
     for (const name of ["conceptual-model.md", "logical-schema.md", "normalization.md", "assumptions.md", "design.json"]) assert.ok(session.artifacts[name], name);
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+
+test("stage 4 returns four draft documents immediately after the plan request", async () => {
+  const design = demoDesign();
+  const plan = { ...design, tables: orderedTables(design).map(table => ({ name: table.name, purpose: table.purpose, dependsOn: [...new Set(table.foreignKeys.map(key => key.refTable).filter(name => name !== table.name))] })) };
+  const provider = await mockProvider([plan]);
+  try {
+    const session = designSession(provider.url);
+    session.interview.summary = "Members book rooms and staff manage bookings.";
+    await transition(session, { action: "design", apiKey: "synthetic-key" });
+    assert.equal(session.designDraft?.tables.length, 0);
+    assert.deepEqual(session.designTextParts?.map(part => part.title), ["Conceptual model", "Logical schema", "Normalization analysis", "Assumptions and remaining ambiguity"]);
+    assert.ok(session.designTextParts?.every(part => part.content.includes("draft")));
+    const input = JSON.parse((provider.calls[0].body.messages as { content: string }[])[1].content).data;
+    assert.equal(input.confirmedAnswers, undefined);
+  } finally { await provider.close(); }
+});
+
+test("Qwen stage 4 requests disable thinking and cap the plan output", async () => {
+  const design = demoDesign();
+  const plan = { ...design, tables: orderedTables(design).map(table => ({ name: table.name, purpose: table.purpose, dependsOn: [...new Set(table.foreignKeys.map(key => key.refTable).filter(name => name !== table.name))] })) };
+  const provider = await mockProvider([plan]);
+  const originalFetch = globalThis.fetch;
+  try {
+    const session = designSession(provider.url);
+    session.config.model = "qwen3.8-flash";
+    session.config.baseUrl = "https://api.gapgpt.ir/v1";
+    globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => originalFetch(String(input).replace("https://api.gapgpt.ir/v1", provider.url), init)) as typeof fetch;
+    await transition(session, { action: "design", apiKey: "synthetic-key" });
+    assert.equal(provider.calls[0].body.enable_thinking, false);
+    assert.deepEqual(provider.calls[0].body.chat_template_kwargs, { enable_thinking: false });
+    assert.equal(provider.calls[0].body.reasoning_effort, "none");
+    assert.deepEqual(provider.calls[0].body.thinking, { type: "disabled" });
+    assert.equal(provider.calls[0].body.max_tokens, 2200);
+    assert.match((provider.calls[0].body.messages as { content: string }[])[0].content, /^\/no_think\n/);
+    assert.ok(session.designDraft?.plan.tables.length);
+  } finally { globalThis.fetch = originalFetch; await provider.close(); }
 });
 
 test("stage 4 repairs duplicate seed keys and normalizes SQL type aliases", async () => {

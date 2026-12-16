@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { artifact, binaryArtifact, designFileNames, writeChangelog, writeChoice, writeDesign, writeGenerationLog, writeIntake, writeRequirements, writeValidation } from "./artifacts";
+import { artifact, binaryArtifact, designFileNames, writeChangelog, writeChoice, writeDesign, writeDesignTextParts, writeGenerationLog, writeIntake, writeRequirements, writeValidation } from "./artifacts";
 import { demoAnswers, demoBrief, demoChoice, demoDesign, demoFollowups, demoIntake, demoQuestions } from "./demo";
 import { generateSQL, mermaidDiagram, validateDesign } from "./design";
 import { advanceDesign } from "./design-generation";
+import { designDocumentInput, designDocumentNames, designDocumentTitles, designDraftTextOutputs } from "./design-documents";
 import { diagramAgentInput, diagramArtifactNames, diagramSchema, validateMermaid } from "./diagram-contract";
 import { renderMermaidPng } from "./diagram";
 import { callModel, environmentConfig, recordDemo } from "./provider";
@@ -53,7 +54,7 @@ function validateChoice(choice: z.infer<typeof choiceSchema>) {
   if (new Set(choice.comparison.map(item => item.dbms)).size !== 4) throw new AppError("DBMS comparison must contain all four distinct options.");
 }
 
-export type WorkflowAction = { action: "intake" | "interview" | "selection" | "design" | "revision" | "diagram" | "approve" | "sql" | "config"; answers?: Record<string, string>; request?: string; diagram?: DiagramKind; config?: ProviderConfig; apiKey?: string; apiKeys?: ApiKeys; agentConfigs?: AgentConfigs };
+export type WorkflowAction = { action: "intake" | "interview" | "selection" | "design" | "design-document" | "revision" | "diagram" | "approve" | "sql" | "config"; answers?: Record<string, string>; request?: string; part?: number; diagram?: DiagramKind; config?: ProviderConfig; apiKey?: string; apiKeys?: ApiKeys; agentConfigs?: AgentConfigs };
 
 export async function draftInterviewAnswers(session: Session, existing: Record<string, string> = {}, apiKeys?: string | ApiKeys): Promise<Record<string, string>> {
   requireState(session.completedStages.includes(1) && !session.interview.ready && session.interview.pending.length, "Complete intake first; automatic answers are only available during an unfinished interview.");
@@ -156,16 +157,37 @@ async function applyTransition(session: Session, action: WorkflowAction): Promis
       session.design = design; session.designVersion = 1;
       writeDesign(session); complete(session, 4, 5);
     } else {
-      delete session.designTextParts;
+      if (!session.designDraft) delete session.designTextParts;
+      const previousTableCount = session.designDraft?.tables.length ?? 0;
       const design = await advanceDesign(session, apiKey);
-      if (!design) return session;
+      if (design || (session.designDraft?.tables.length ?? 0) !== previousTableCount) {
+        for (const names of Object.values(diagramArtifactNames)) {
+          delete session.artifacts[names.source];
+          delete session.artifacts[names.image];
+        }
+      }
+      if (!design) {
+        if (session.designDraft) session.designTextParts = designDraftTextOutputs(session.designDraft);
+        return session;
+      }
       validateDesign(design);
       session.design = design;
       session.designVersion = 1;
       delete session.designDraft;
+      session.designTextParts = [];
       writeDesign(session);
       complete(session, 4, 5);
     }
+  } else if (action.action === "design-document") {
+    requireState(session.design && session.choice, "Finish the design before generating its explanations.");
+    const index = action.part;
+    requireState(Number.isInteger(index) && index! >= 0 && index! < designDocumentNames.length, "Choose one of the four design documents.");
+    const part = index!;
+    if (demo) return session;
+    const result = await callModel(session, "design", z.object({ content: z.string().trim().min(40).max(6000) }), designDocumentInput(session, part), apiKey, undefined, { prompt: "design-document", label: "document " + designDocumentTitles[part] });
+    const output = { name: designDocumentNames[part], title: designDocumentTitles[part], content: result.content };
+    session.designTextParts = [...(session.designTextParts ?? []).filter(item => item.name !== output.name), output].sort((a, b) => designDocumentNames.indexOf(a.name) - designDocumentNames.indexOf(b.name));
+    writeDesignTextParts(session);
   } else if (action.action === "revision") {
     requireState(session.design && session.choice, "Generate a design before requesting revisions.");
     if (!action.request || action.request.trim().length < 8) throw new AppError("Describe your revision in at least 8 characters.");
@@ -188,27 +210,29 @@ async function applyTransition(session: Session, action: WorkflowAction): Promis
     } else revision = await callModel(session, "revision", revisedSchema, { ...context(session), design: session.design, request: action.request }, apiKey, result => { validateDesign(result.design); validateChoice({ selected: result.selected, rationale: result.rationale, comparison: result.comparison }); });
     validateDesign(revision.design);
     session.design = revision.design;
+    delete session.designTextParts;
     session.choice = { selected: revision.selected, rationale: revision.rationale, comparison: revision.comparison };
     session.designVersion += 1;
     session.changes.push({ version: session.designVersion, at: new Date().toISOString(), request: action.request, summary: revision.summary, files: ["requirements.md", "dbms-choice.md", ...designFileNames, "schema.sql (invalidated)", "seed.sql (invalidated)", "validation.md (invalidated)"] });
     invalidate(session); writeRequirements(session); writeChoice(session); writeDesign(session);
   } else if (action.action === "diagram") {
-    requireState(session.design && session.choice, "Generate a design before drawing a diagram.");
+    requireState(session.choice && (session.design || session.designDraft?.tables.length), "Generate at least one table before drawing a diagram.");
+    const diagramDesign = session.design ?? { ...session.designDraft!.plan, tables: session.designDraft!.tables };
     const kind = action.diagram;
     if (!kind || !(kind in diagramArtifactNames)) throw new AppError("Choose the conceptual or logical diagram.");
     const names = diagramArtifactNames[kind];
     let source: string;
     if (demo) {
-      source = validateMermaid(mermaidDiagram(session.design, kind === "logical" ? session.choice.selected : undefined, kind));
-      recordDemo(session, "diagram", { kind, design: session.design.name }, { mermaid: source });
+      source = validateMermaid(mermaidDiagram(diagramDesign, kind === "logical" ? session.choice.selected : undefined, kind));
+      recordDemo(session, "diagram", { kind, design: diagramDesign.name }, { mermaid: source });
     } else {
-      const result = await callModel(session, "diagram", diagramSchema, diagramAgentInput(session.design, kind, session.choice.selected), apiKey, value => { validateMermaid(value.mermaid); }, { prompt: "diagram", label: "draw " + kind + " diagram" });
+      const result = await callModel(session, "diagram", diagramSchema, diagramAgentInput(diagramDesign, kind, session.choice.selected), apiKey, value => { validateMermaid(value.mermaid); }, { prompt: "diagram", label: "draw " + kind + " diagram" });
       source = validateMermaid(result.mermaid);
     }
     const png = await renderMermaidPng(source);
     artifact(session, names.source, source, 4);
     binaryArtifact(session, names.image, png, "image/png", 4);
-    writeDesign(session);
+    if (session.design) writeDesign(session);
   } else if (action.action === "approve") {
     requireState(session.design && session.choice && !session.approvedAt, "Generate and review the design before approving it.");
     session.approvedAt = new Date().toISOString();

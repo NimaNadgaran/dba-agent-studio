@@ -258,9 +258,9 @@ export default function Studio() {
       let current = requestSession.mode === "live" && (JSON.stringify(requestSession.config) !== JSON.stringify(workspaceConfig) || Object.keys(requestSession.agentConfigs || {}).length)
         ? (await request(`/api/sessions/${requestSession.id}`, { method: "POST", body: JSON.stringify({ action: "config", version: requestSession.version, config: workspaceConfig, agentConfigs: {} }) })).session as Session
         : requestSession;
-      let body: { session: Session };
+      let body: { session: Session } = { session: current };
       let parts = 0;
-      do {
+      if (!(action === "design" && current.design)) do {
         if (action === "design" && current.mode === "live") {
           const draft = current.designDraft;
           setBusy(draft ? "Designing table " + (draft.tables.length + 1) + " of " + draft.plan.tables.length + ": " + draft.plan.tables[draft.tables.length].name : "Planning the design and table dependencies");
@@ -274,6 +274,15 @@ export default function Studio() {
           if (parts >= 31) throw new Error("Design paused at the request safety limit. Saved parts are kept; resume to continue.");
         }
       } while (action === "design" && current.mode === "live" && !current.design);
+      if (action === "design" && current.mode === "live" && current.design) {
+        for (let part = 0; part < designDocumentNames.length; part += 1) {
+          if (current.designTextParts?.some(output => output.name === designDocumentNames[part])) continue;
+          setBusy(`Writing ${["conceptual model", "logical schema", "normalization analysis", "assumptions"][part]} (${part + 1} of 4)`);
+          body = await request(`/api/sessions/${current.id}`, { method: "POST", body: JSON.stringify({ action: "design-document", part, version: current.version, apiKeys }) });
+          current = body.session;
+          setSession(current);
+        }
+      }
       if (action === "interview") {
         setAnswers({});
         localStorage.removeItem(`dba-answers-${session.id}-${session.interview.rounds.length}`);
@@ -290,6 +299,7 @@ export default function Studio() {
       if (Object.keys(apiKeys).length) request("/api/config").then(body => setSystem(body)).catch(() => undefined);
       if (action === "diagram" && extra.diagram) {
         const documentName = diagramArtifactNames[extra.diagram].markdown;
+        setCollapsedParts(current => ({ ...current, [`design:${documentName}`]: false }));
         window.setTimeout(() => document.getElementById(`design-output-${documentName}`)?.scrollIntoView({ behavior: "smooth", block: "end" }), 120);
       }
       if (action === "sql") announce(body.session.completedStages.includes(6) ? body.session.validation?.status === "passed" ? "Schema and seed executed successfully. Your database bundle is ready." : "SQL compiled. Target-engine execution is still required; see validation report." : body.session.stage === 5 ? "Validation repaired the design. Please review and approve the changed version." : "Validation failed. Review the validation report and refine the design.", body.session.validation?.status === "failed");
@@ -376,6 +386,7 @@ export default function Studio() {
   const title = screen === "workspace" ? session?.title || "Workspace" : screen === "overview" ? "Overview" : screen === "workspaces" ? "Your workspaces" : screen === "prompts" ? "Prompt library" : screen === "activity" ? "Activity & traces" : "Settings";
   const currentArtifacts = session ? sortedArtifacts(session.artifacts) : [];
   const designOutputs = session?.design ? designTextOutputs(session) : session?.designTextParts ?? [];
+  const completedDesignOutputs = session?.design && session.mode === "live" && session.designTextParts ? session.designTextParts.length : designOutputs.length;
 
   function artifactList(items: Artifact[]) {
     return <div className="artifact-list">{items.map(item => {
@@ -422,19 +433,22 @@ export default function Studio() {
       {activeStage === 4 && <>
         <p className="stage-intro">Four explanations of your design: the conceptual model, the logical schema, the normalization analysis, and the assumptions. On the two diagram documents, Draw image runs a separate Mermaid prompt and compiles the result locally into a PNG.</p>
         {designError && <p className="provider-result provider-error" role="alert">{designError} Your saved requirements are unchanged. Completed design parts are kept. Resume generation or adjust the model in Agent configuration.</p>}
-        {session.design ? <div className="design-text-outputs">{designOutputs.map((output, index) => {
+        {session.designDraft && <div className="info-note" role="status" aria-label="Design generation progress"><ListChecks size={17} /><span><b>{session.designDraft.tables.length} of {session.designDraft.plan.tables.length} tables saved.</b> The four draft documents update as each table request completes.</span></div>}
+        {session.designDraft && <p className="helper-text">Diagram buttons use the tables saved so far. Draft diagrams are cleared when more tables are generated; redraw them after generation finishes.</p>}
+        {session.design && session.mode === "live" && completedDesignOutputs < 4 && <div className="info-note" role="status"><ListChecks size={17} /><span>{completedDesignOutputs} of 4 concise explanations generated. Each explanation uses its own small request.</span></div>}
+        {designOutputs.length > 0 ? <div className="design-text-outputs">{designOutputs.map((output, index) => {
           const imageName = output.name === "conceptual-model.md" ? "conceptual-model.png" : output.name === "logical-schema.md" ? "logical-schema.png" : "";
           const collapseKey = `design:${output.name}`;
           const collapsed = isPartCollapsed(collapseKey);
           return <section className="design-text-output" key={output.name} id={`design-output-${output.name}`} aria-label={output.title}>
-            <div className="design-text-heading"><h3>{index + 1}. {output.title}</h3><div className="design-text-actions"><button type="button" className="document-expand" aria-expanded={!collapsed} onClick={() => togglePart(collapseKey)}>{collapsed ? "Show more" : "Show less"}</button>{imageName && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void run("diagram", { diagram: imageName.startsWith("conceptual") ? "conceptual" : "logical" })}><ImageIcon size={14} /> {session.artifacts[imageName] ? "Redraw image" : "Draw image"}</Button>}</div></div>
-            <div className={`stage-part-body ${collapsed ? "collapsed" : ""}`}><div className="design-output-markdown"><Markdown content={output.content} artifactBase={`/api/sessions/${session.id}/artifacts/`} /></div></div>
+            <div className="design-text-heading"><h3>{index + 1}. {output.title}</h3><div className="design-text-actions"><button type="button" className="document-expand" aria-expanded={!collapsed} onClick={() => togglePart(collapseKey)}>{collapsed ? "Show more" : "Show less"}</button>{imageName && <Button kind="secondary" disabled={Boolean(busy) || (!session.design && !session.designDraft?.tables.length)} onClick={() => void run("diagram", { diagram: imageName.startsWith("conceptual") ? "conceptual" : "logical" })}><ImageIcon size={14} /> {session.artifacts[imageName] ? "Redraw image" : "Draw image"}</Button>}</div></div>
+            <div className={`stage-part-body ${collapsed ? "collapsed" : ""}`}><div className="design-output-markdown"><Markdown content={output.content + (!session.design && imageName && session.artifacts[imageName] ? `\n\n![Draft diagram](${imageName})` : "")} artifactBase={`/api/sessions/${session.id}/artifacts/`} /></div></div>
           </section>;
         })}</div> : <>
-          {session.mode === "live" && <><p className="helper-text">Built in small, saved parts: a compact table plan, then one table per request. Retries resume from the last saved part. The four documents are compiled locally after the tables pass validation.</p>{session.designDraft && <div className="info-note" role="status" aria-label="Design generation progress"><ListChecks size={17} /><span><b>{session.designDraft.tables.length} of {session.designDraft.plan.tables.length} tables saved.</b> You can reload and resume without regenerating saved tables.</span></div>}</>}
+          {session.mode === "live" && <p className="helper-text">Built in small, saved parts: a compact table plan, one table per request, then four concise document requests. Retries resume from saved parts.</p>}
           <div className="design-deliverables">{["Conceptual model explanation", "Logical schema, types & indexes", "Functional dependencies & 3NF analysis", "Assumptions & remaining ambiguity"].map((item, index) => <div key={item}><span>0{index + 1}</span><FileCheck2 size={18} /><b>{item}</b><Check size={14} /></div>)}</div>
-          <Button disabled={Boolean(busy)} onClick={() => void run("design")}><Sparkles size={15} /> {session.designDraft ? "Resume design" : "Generate a complete design"} <ArrowRight size={15} /></Button>
         </>}
+        {(!session.design || (session.mode === "live" && completedDesignOutputs < 4)) && <Button disabled={Boolean(busy)} onClick={() => void run("design")}><Sparkles size={15} /> {session.design ? "Generate remaining explanations" : session.designDraft ? "Resume design" : "Generate a complete design"} <ArrowRight size={15} /></Button>}
         {session.design && <Button onClick={() => void download()}>Download the four-part output <ArrowRight size={15} /></Button>}
       </>}
       {activeStage === 5 && <>

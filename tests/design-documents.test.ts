@@ -66,3 +66,11 @@ test("text outputs wait for a canonical design and database choice", () => {
   session.design = demoDesign();
   assert.deepEqual(designTextOutputs(session), []);
 });
+
+test("generated explanations survive artifact regeneration", () => {
+  const session = sessionWithDesign();
+  session.designTextParts = [{ name: designDocumentNames[0], title: "Conceptual model", content: "A generated conceptual model." }];
+  writeDesign(session);
+  assert.match(session.artifacts[designDocumentNames[0]].content, /A generated conceptual model\./);
+  assert.match(session.artifacts[designDocumentNames[1]].content, /This text explains/);
+});

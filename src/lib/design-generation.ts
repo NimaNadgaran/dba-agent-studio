@@ -176,17 +176,16 @@ function repairSeedKeys(table: Omit<Table, "functionalDependencies" | "normaliza
 }
 
 export async function advanceDesign(session: Session, apiKeys?: string | ApiKeys): Promise<Design | undefined> {
-  const summary = session.interview.summary.trim().slice(0, 6000);
-  const confirmedAnswers = session.interview.rounds.flatMap(round => round.questions.map(question => ({ question: question.question, answer: round.answers[question.id] })));
-  const compactAnswers = summary && JSON.stringify(confirmedAnswers).length <= 4000 ? { confirmedAnswers } : {};
-  const requirements = { brief: session.description.slice(0, 2000), requirements: summary, ...(!summary ? { confirmedAnswers: confirmedAnswers.slice(0, 12) } : {}), dbms: session.choice?.selected };
+  const summary = session.interview.summary.trim().slice(0, 2400);
+  const confirmedAnswers = session.interview.rounds.flatMap(round => round.questions.map(question => ({ question: question.question.slice(0, 160), answer: (round.answers[question.id] ?? "").slice(0, 260) })));
+  const requirements = { brief: session.description.slice(0, 700), requirements: summary, ...(!summary ? { confirmedAnswers: confirmedAnswers.slice(0, 8) } : {}), dbms: session.choice?.selected };
   if (!session.designDraft) {
     const plan = await callModel(session, "design", designPlanSchema, {
-      brief: session.description.slice(0, 2000),
+      brief: session.description.slice(0, 700),
       requirements: summary,
       phase: "plan",
-      candidateEntities: session.intake?.entities.slice(0, 24),
-      ...(!summary ? { confirmedAnswers } : compactAnswers),
+      intake: session.intake ? { summary: session.intake.summary.slice(0, 700), actors: session.intake.actors.slice(0, 6), entities: session.intake.entities.slice(0, 12), processes: session.intake.processes.slice(0, 6), risks: session.intake.risks.slice(0, 6) } : undefined,
+      ...(!summary ? { confirmedAnswers: confirmedAnswers.slice(0, 8) } : {}),
       dbms: session.choice?.selected,
     }, apiKeys, validatePlan, { prompt: "design-plan", label: "design plan" });
     session.designDraft = { plan, tables: [] };
@@ -233,10 +232,9 @@ export async function advanceDesign(session: Session, apiKeys?: string | ApiKeys
     const failure = settled.find(result => result.status === "rejected");
     const byName = new Map([...tables, ...builtTables].map(table => [table.name, table]));
     tables = draft.plan.tables.flatMap(planned => byName.get(planned.name) ?? []);
-    if (failure) {
-      session.designDraft = { plan: draft.plan, tables };
-      throw failure.reason;
-    }
+    session.designDraft = { plan: draft.plan, tables };
+    if (failure) throw failure.reason;
+    if (tables.length < draft.plan.tables.length) return;
   }
   const design = designSchema.parse({ ...draft.plan, tables });
   validateDesign(design);

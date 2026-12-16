@@ -72,6 +72,16 @@ export async function draftInterviewAnswers(session: Session, existing: Record<s
   return answers;
 }
 
+export async function reasonableInterviewAnswers(session: Session, apiKeys?: string | ApiKeys): Promise<Record<string, string>> {
+  requireState(session.completedStages.includes(1) && !session.interview.ready && session.interview.pending.length, "Complete intake first; reasonable fill is only available during an unfinished interview.");
+  const questions = session.interview.pending;
+  if (session.mode === "demo") return Object.fromEntries(questions.map(({ id }) => [id, ""]));
+  const result = await callModel(session, "interview", z.object({ answers: z.array(z.object({ id: z.string().min(1).max(60), answered: z.boolean().optional(), answer: z.string().max(12000).default("") })).min(1).max(14) }), { phase: "reasonable-autofill", intake: session.intake, questions: questions.map(({ id, question }) => ({ id, question })) }, apiKeys, draft => {
+    if (draft.answers.length !== questions.length || new Set(draft.answers.map(answer => answer.id)).size !== questions.length || draft.answers.some(answer => !questions.some(question => question.id === answer.id)) || draft.answers.some(answer => (answer.answered ?? Boolean(answer.answer.trim())) && answer.answer.trim().length < 2)) throw new AppError("Reasonable answers must match each pending question and leave unanswered questions blank.");
+  });
+  return Object.fromEntries(result.answers.map(({ id, answered, answer }) => [id, (answered ?? Boolean(answer.trim())) ? answer.trim() : ""]));
+}
+
 export async function transition(session: Session, action: WorkflowAction): Promise<Session> {
   const logStart = session.logs.length;
   const startedAt = new Date().toISOString();

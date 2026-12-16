@@ -5,8 +5,8 @@ import { z } from "zod";
 import { callModel, environmentConfig, listProviderModels, providerReady, providerSecret } from "../src/lib/provider";
 import { normalizeApiKey, credentialScope, presetConfig } from "../src/lib/provider-catalog";
 import { agentConfigsSchema, choiceSchema } from "../src/lib/types";
-import { demoAnswers, draftInterviewAnswers, newSession, transition } from "../src/lib/workflow";
-import { demoChoice, demoDesign } from "../src/lib/demo";
+import { demoAnswers, draftInterviewAnswers, newSession, reasonableInterviewAnswers, transition } from "../src/lib/workflow";
+import { demoChoice, demoDesign, demoIntake } from "../src/lib/demo";
 import type { Design, Session } from "../src/lib/types";
 import { orderedTables } from "../src/lib/design";
 
@@ -300,6 +300,27 @@ test("autofill rejects unrelated generated question IDs and preserves interview 
     const before = structuredClone(session.interview);
     await assert.rejects(() => draftInterviewAnswers(session, {}, "synthetic-key"), /each unanswered question exactly once/);
     assert.deepEqual(session.interview, before); assert.equal(session.stage, 2);
+  } finally { await provider.close(); }
+});
+
+test("reasonable interview fill accepts answer strings without a separate answered flag", async () => {
+  const provider = await mockProvider([{ answers: [
+    { id: "entities", answer: "Animals and care observations are recorded." },
+    { id: "retention", answer: "" },
+  ] }]);
+  try {
+    const session = newSession("Design a wildlife rescue register for staff recording animals and care observations.", { provider: "compatible", baseUrl: provider.url, model: "mock" });
+    session.stage = 2; session.completedStages = [1]; session.intake = structuredClone(demoIntake);
+    session.interview.pending = [
+      { id: "entities", category: "Entities & attributes", question: "Which records are needed?", hint: "Name records." },
+      { id: "retention", category: "Security & privacy", question: "How long should records be kept?", hint: "State a duration." },
+    ];
+    const answers = await reasonableInterviewAnswers(session, "temporary-autofill-secret");
+    assert.deepEqual(answers, { entities: "Animals and care observations are recorded.", retention: "" });
+    const payload = JSON.parse((provider.calls[0].body.messages as { content: string }[])[1].content).data;
+    assert.equal(payload.phase, "reasonable-autofill");
+    assert.deepEqual(payload.intake, session.intake);
+    assert.equal(payload.brief, undefined);
   } finally { await provider.close(); }
 });
 

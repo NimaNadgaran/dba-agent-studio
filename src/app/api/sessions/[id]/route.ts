@@ -5,7 +5,7 @@ import { readSession, saveSession, withSessionLock } from "@/lib/store";
 import { readSavedKey, saveKey } from "@/lib/key-store";
 import { credentialScope } from "@/lib/provider-catalog";
 import { AppError, agentConfigsSchema, apiKeysSchema, diagramKinds, providerSchema } from "@/lib/types";
-import { draftInterviewAnswers, saveInterviewDraft, transition, type WorkflowAction } from "@/lib/workflow";
+import { draftInterviewAnswers, reasonableInterviewAnswers, saveInterviewDraft, transition, type WorkflowAction } from "@/lib/workflow";
 import { closePlayground, inspectDatabase, openPlayground, runQuery, uploadSql } from "@/lib/database-playground";
 import { generateSQL } from "@/lib/design";
 
@@ -19,7 +19,7 @@ export async function GET(request: NextRequest, { params }: Params) {
 export async function POST(request: NextRequest, { params }: Params) {
   try {
     authorize(request);
-    const body = await readBody(request, z.object({ action: z.enum(["save-interview-draft", "autofill", "intake", "interview", "selection", "design", "revision", "diagram", "approve", "sql", "config", "database-open", "database-upload", "database-refresh", "database-query", "database-close"]), version: z.number().int().min(1).optional(), dbms: z.enum(["PostgreSQL", "MySQL", "SQLite", "SQL Server"]).optional(), sql: z.string().max(20000).optional(), answers: z.record(z.string(), z.string().max(12000)).optional(), request: z.string().max(12000).optional(), diagram: z.enum(diagramKinds).optional(), config: providerSchema.optional(), agentConfigs: agentConfigsSchema.optional(), apiKeys: apiKeysSchema.optional(), apiKey: z.string().max(1000).optional() }));
+    const body = await readBody(request, z.object({ action: z.enum(["save-interview-draft", "autofill", "reasonable-autofill", "intake", "interview", "selection", "design", "revision", "diagram", "approve", "sql", "config", "database-open", "database-upload", "database-refresh", "database-query", "database-close"]), version: z.number().int().min(1).optional(), dbms: z.enum(["PostgreSQL", "MySQL", "SQLite", "SQL Server"]).optional(), sql: z.string().max(20000).optional(), answers: z.record(z.string(), z.string().max(12000)).optional(), request: z.string().max(12000).optional(), diagram: z.enum(diagramKinds).optional(), config: providerSchema.optional(), agentConfigs: agentConfigsSchema.optional(), apiKeys: apiKeysSchema.optional(), apiKey: z.string().max(1000).optional() }));
     const id = (await params).id;
     if (body.action.startsWith("database-")) {
       if (body.action === "database-close") { await closePlayground(id); return NextResponse.json({ closed: true }); }
@@ -56,6 +56,12 @@ export async function POST(request: NextRequest, { params }: Params) {
       try {
         if (body.action === "autofill") {
           const answers = await draftInterviewAnswers(session, session.interview.draftAnswers, apiKeys);
+          saveInterviewDraft(session, answers);
+          await saveSession(session);
+          return NextResponse.json({ session, answers });
+        }
+        if (body.action === "reasonable-autofill") {
+          const answers = await reasonableInterviewAnswers(session, apiKeys);
           saveInterviewDraft(session, answers);
           await saveSession(session);
           return NextResponse.json({ session, answers });

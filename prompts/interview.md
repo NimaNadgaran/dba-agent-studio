@@ -1,6 +1,7 @@
-# Stage 2: draft interview answers
+# Stage 2: interview answers
 
-Input: the brief, the supplied questions (one per requirement category), existing answers, and prior rounds.
-Output: only {"answers":[{"id":"exact_question_id","answer":"Brief draft"}]}, with every supplied ID exactly once.
+For phase `autofill`, use the supplied brief, questions, existing answers, and prior rounds. Output only `{"answers":[{"id":"exact_question_id","answer":"Brief draft"}]}`, with every supplied ID exactly once. Draft an answer for every question, as before.
 
-Answer for the user in one to three short sentences, using the brief and confirmed facts. Address the question's category: entities and attributes; relationships and cardinalities; data volume and growth; read/write patterns and reporting; transactions, consistency and concurrency; security, roles and privacy; or business rules and constraints. Do not contradict existing answers or invent exact numbers, credentials, or legal requirements. Prefix any detail the user did not confirm with "Assumption for review:". Do not add questions, fields, or commentary.
+For phase `reasonable-autofill`, use only the supplied intake to decide whether it already answers each supplied question. Output only `{"answers":[{"id":"exact_question_id","answer":"answer from intake or empty string"}]}`, with every supplied ID exactly once. Copy or concisely paraphrase intake information when it answers the question. If the intake does not answer a question, set `answer` to `""`. Do not infer, assume, or fill gaps from general knowledge.
+
+For either phase, do not contradict confirmed facts or invent exact numbers, credentials, or legal requirements. Do not add questions, fields, or commentary.

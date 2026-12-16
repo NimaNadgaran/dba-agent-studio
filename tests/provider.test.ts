@@ -222,7 +222,7 @@ test("selection retries with a larger output budget after a length truncation", 
 
 test("automatic repair is bounded, records real failure, and requires fresh approval", async () => {
   const broken = demoDesign(); broken.tables.find(table => table.name === "spaces")!.rows[0].capacity = -2;
-  const provider = await mockProvider([demoDesign()]);
+  const provider = await mockProvider([{ tables: [{ name: "spaces", rows: demoDesign().tables.find(table => table.name === "spaces")!.rows }] }]);
   try {
     const session = newSession("A multi-location coworking system requiring reliable reservations and invoices.", { provider: "ollama", model: "mock-repair", baseUrl: provider.url });
     session.design = broken; session.designVersion = 1; session.choice = { ...structuredClone(demoChoice), selected: "SQLite" }; session.approvedAt = new Date().toISOString(); session.stage = 6; session.completedStages = [1, 2, 3, 4, 5];
@@ -232,6 +232,8 @@ test("automatic repair is bounded, records real failure, and requires fresh appr
     assert.equal(session.approvedAt, undefined); assert.equal(session.stage, 5); assert.equal(session.designVersion, 2);
     assert.equal(session.artifacts["schema.sql"], undefined); assert.equal(session.changes.length, 1);
     assert.ok(JSON.stringify(provider.calls[0].body).includes("CHECK constraint failed"));
+    assert.deepEqual(session.design!.tables.find(table => table.name === "members"), broken.tables.find(table => table.name === "members"));
+    assert.ok(!JSON.stringify(provider.calls[0].body).includes("schema.sql"));
     await transition(session, { action: "approve" }); await transition(session, { action: "sql" });
     assert.equal((session as Session).validation?.status, "passed"); assert.ok(session.artifacts["seed.sql"]);
   } finally { await provider.close(); }

@@ -16,6 +16,8 @@ npm run dev
 
 Open **http://127.0.0.1:3000**. The offline example works immediately without an API key, Docker, or an external database. Fonts and diagrams are bundled locally.
 
+For the production server, run `npm run build` followed by `npm run start` and open **http://127.0.0.1:3001**.
+
 Production:
 
 ```powershell

@@ -259,8 +259,21 @@ async function applyTransition(session: Session, action: WorkflowAction): Promis
       }
       writeValidation(session, result);
       if (demo || attempt === maxAttempts) break;
-      const fixed: Design = await callModel(session, "repair", designSchema, { ...context(session), design: session.design, schema: sql.schema, seed: sql.seed, error: result.error, validationAttempt: attempt }, apiKey, validateDesign);
-      session.design = fixed; session.designVersion += 1; repaired = true;
+      const current = session.design!;
+      const tablePatch = designSchema.shape.tables.element.partial().required({ name: true });
+      const repairSchema = z.object({ tables: z.array(tablePatch).min(1) });
+      type TablePatch = z.infer<typeof tablePatch>;
+      const mergeRepair = (tables: TablePatch[]): Design => designSchema.parse({ ...current, tables: current.tables.map(table => ({ ...table, ...tables.find(item => item.name === table.name) })) });
+      const errorText = (result.error ?? "").toLowerCase();
+      const matches = current.tables.filter(table => errorText.includes(table.name.toLowerCase()) || table.checks.some(check => errorText.includes(check.name.toLowerCase()) || errorText.includes(check.expression.toLowerCase())) || table.indexes.some(index => errorText.includes(index.name.toLowerCase())));
+      const targets = matches.length === 1 ? matches : current.tables;
+      const fixed = await callModel(session, "repair", repairSchema, { dbms: session.choice.selected, requirements: session.interview.summary.slice(0, 1000), tables: targets, otherTables: current.tables.filter(table => !targets.includes(table)).map(table => ({ name: table.name, primaryKey: table.primaryKey, unique: table.unique, rows: table.rows.map(row => Object.fromEntries([...table.primaryKey, ...table.unique.flat()].map(key => [key, row[key]]))) })), error: result.error, validationAttempt: attempt }, apiKey, candidate => {
+        const names = candidate.tables.map(table => table.name);
+        if (new Set(names).size !== names.length || names.some(name => !current.tables.some(table => table.name === name))) throw new AppError("Return only distinct existing tables that need repair.");
+        if (candidate.tables.some(table => Object.keys(table).length < 2)) throw new AppError("Include at least one changed field for each table.");
+        validateDesign(mergeRepair(candidate.tables));
+      }, { prompt: "repair", label: "SQL repair" });
+      session.design = mergeRepair(fixed.tables); session.designVersion += 1; repaired = true;
       session.changes.push({ version: session.designVersion, at: new Date().toISOString(), request: "Automatic execution-validation repair", summary: `Corrected canonical model after ${result.engine} rejected execution: ${result.error}. Approval invalidated; review is required before exporting SQL.`, files: ["requirements.md", ...designFileNames, "schema.sql (invalidated)", "seed.sql (invalidated)"] });
       invalidate(session); writeRequirements(session); writeDesign(session);
     }

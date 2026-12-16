@@ -104,7 +104,7 @@ function tokenCount(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-export async function callModel<T>(session: Session, stage: string, schema: z.ZodType<T>, input: unknown, apiKey?: string | ApiKeys, validate?: (result: T) => void, options?: { prompt: "design-plan" | "design-table" | "design-document" | "diagram"; label: string }): Promise<T> {
+export async function callModel<T>(session: Session, stage: string, schema: z.ZodType<T>, input: unknown, apiKey?: string | ApiKeys, validate?: (result: T) => void, options?: { prompt: "design-plan" | "design-table" | "design-document" | "diagram" | "repair"; label: string }): Promise<T> {
   const config = session.config;
   providerReady(config, apiKey);
   if (config.provider === "demo") throw new AppError("Offline mode only supports its clearly labelled example. Use a live provider for arbitrary briefs.");
@@ -120,7 +120,7 @@ export async function callModel<T>(session: Session, stage: string, schema: z.Zo
   const perTable = options?.prompt === "design-table";
   const designPlan = options?.prompt === "design-plan";
   const designDocument = options?.prompt === "design-document";
-  const nonThinkingQwen = (stage === "design" || stage === "diagram") && matchingPreset(config)?.id === "gapgpt" && /(?:^|[\/])qwen[\w.:-]*/i.test(config.model);
+  const nonThinkingQwen = (stage === "design" || stage === "diagram" || stage === "repair") && matchingPreset(config)?.id === "gapgpt" && /(?:^|[\/])qwen[\w.:-]*/i.test(config.model);
   const diagram = options?.prompt === "diagram";
   const maxAttempts = fastInterview ? 1 : compactSelection ? 2 : perTable ? Math.max(2, Math.min(4, Number(process.env.LLM_MAX_ATTEMPTS) || 3)) : Math.max(1, Math.min(options ? 2 : 4, Number(process.env.LLM_MAX_ATTEMPTS) || 3));
   const stageLabel = options?.label || stage;
